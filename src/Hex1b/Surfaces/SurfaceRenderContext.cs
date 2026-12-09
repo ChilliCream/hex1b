@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Globalization;
 using Hex1b.Layout;
 using Hex1b.Nodes;
 using Hex1b.Sixel;
@@ -275,7 +277,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
         if (string.IsNullOrEmpty(text))
             return;
 
-        WriteToSurface(_cursorX, _cursorY, text, updateCursor: true);
+        WriteToSurface(_cursorX, _cursorY, text.AsSpan(), updateCursor: true);
     }
 
     /// <inheritdoc />
@@ -811,16 +813,46 @@ public class SurfaceRenderContext : Hex1bRenderContext
         if (CurrentLayoutProvider == null)
         {
             SetCursorPosition(x, y);
-            WriteToSurface(x, y, text, updateCursor: true);
+            WriteToSurface(x, y, text.AsSpan(), updateCursor: true);
             return;
         }
 
-        // Apply clipping from the layout provider
-        var (adjustedX, clippedText) = CurrentLayoutProvider.ClipString(x, y, text);
+        if (LayoutProviderHelper.UsesStandardClipping(CurrentLayoutProvider))
+        {
+            Span<char> scratch = stackalloc char[512];
+            char[]? rented = null;
+            try
+            {
+                if (LayoutProviderHelper.TryClipToSpan(
+                        CurrentLayoutProvider,
+                        x,
+                        y,
+                        text,
+                        scratch,
+                        out var adjustedX,
+                        out var clippedSpan,
+                        out rented,
+                        out _)
+                    && !clippedSpan.IsEmpty)
+                {
+                    SetCursorPosition(adjustedX, y);
+                    WriteToSurface(adjustedX, y, clippedSpan, updateCursor: true);
+                }
+            }
+            finally
+            {
+                if (rented is not null)
+                    ArrayPool<char>.Shared.Return(rented);
+            }
+            return;
+        }
+
+        // Fall back to custom ILayoutProvider implementations.
+        var (customAdjustedX, clippedText) = CurrentLayoutProvider.ClipString(x, y, text);
         if (clippedText.Length > 0)
         {
-            SetCursorPosition(adjustedX, y);
-            WriteToSurface(adjustedX, y, clippedText, updateCursor: true);
+            SetCursorPosition(customAdjustedX, y);
+            WriteToSurface(customAdjustedX, y, clippedText.AsSpan(), updateCursor: true);
         }
     }
 
@@ -1259,7 +1291,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// Writes text to the surface, parsing ANSI escape codes.
     /// Uses grapheme cluster enumeration for proper Unicode handling.
     /// </summary>
-    private void WriteToSurface(int x, int y, string text, bool updateCursor)
+    private void WriteToSurface(int x, int y, ReadOnlySpan<char> text, bool updateCursor)
     {
         // Apply coordinate offset for child surface rendering
         var writeX = x - _offsetX;
@@ -1384,13 +1416,13 @@ public class SurfaceRenderContext : Hex1bRenderContext
             && (cell.Character != " " || cell.Background is not null);
 
     /// <summary>
-    /// Gets the next grapheme cluster from the string starting at the given index.
+    /// Gets the next grapheme cluster from the text span starting at the given index.
     /// </summary>
     /// <param name="text">The source text.</param>
     /// <param name="start">The starting index.</param>
     /// <param name="charCount">The number of UTF-16 chars consumed.</param>
     /// <returns>The grapheme cluster as a string.</returns>
-    private static string GetNextGrapheme(string text, int start, out int charCount)
+    private static string GetNextGrapheme(ReadOnlySpan<char> text, int start, out int charCount)
     {
         if (start >= text.Length)
         {
@@ -1403,11 +1435,11 @@ public class SurfaceRenderContext : Hex1bRenderContext
         // the text element enumerator both allocate a new string per call, so the strings come
         // from GraphemeStringCache, which hands out shared instances.
         //
-        // For printable ASCII (0x20–0x7E), each char is always a complete single-char grapheme.
+        // For printable ASCII (0x20-0x7E), each char is always a complete single-char grapheme.
         //
         // PITFALL: We must also check that the NEXT character is ASCII (or end-of-string).
         // Keycap emoji sequences start with an ASCII char followed by U+FE0F (variation
-        // selector) + U+20E3 (combining enclosing keycap), e.g. 1️⃣ = '1' + U+FE0F + U+20E3.
+        // selector) + U+20E3 (combining enclosing keycap), e.g. 1+FE0F+20E3.
         // Without the next-char guard, we'd return '1' as a standalone grapheme and break
         // the keycap sequence. All Unicode combining marks and variation selectors are >= 0x80,
         // so checking text[start+1] < 0x80 is sufficient to detect this.
@@ -1419,19 +1451,17 @@ public class SurfaceRenderContext : Hex1bRenderContext
             return GraphemeStringCache.GetAscii(ch);
         }
 
-        // Use .NET's grapheme cluster segmentation to properly handle:
-        // - Surrogate pairs (emoji like 🖥)
-        // - Combining characters (variation selectors like U+FE0F)
-        // - Extended grapheme clusters (emoji + skin tones, ZWJ sequences)
-        charCount = System.Globalization.StringInfo.GetNextTextElementLength(text.AsSpan(start));
-        return GraphemeStringCache.Get(text.AsSpan(start, charCount));
+        // Use .NET's grapheme cluster segmentation to properly handle surrogate pairs,
+        // combining characters, and extended grapheme clusters (emoji + skin tones, ZWJ sequences).
+        charCount = StringInfo.GetNextTextElementLength(text[start..]);
+        return GraphemeStringCache.Get(text.Slice(start, charCount));
     }
 
     /// <summary>
     /// Parses an escape sequence starting at the given index.
     /// Returns the number of characters consumed, or 0 if not a recognized sequence.
     /// </summary>
-    private int ParseEscapeSequence(string text, int start)
+    private int ParseEscapeSequence(ReadOnlySpan<char> text, int start)
     {
         if (start + 1 >= text.Length)
             return 0;
@@ -1468,7 +1498,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// <summary>
     /// Parses a CSI (Control Sequence Introducer) sequence.
     /// </summary>
-    private int ParseCsiSequence(string text, int start)
+    private int ParseCsiSequence(ReadOnlySpan<char> text, int start)
     {
         // Find the end of the sequence (final byte in range 0x40-0x7E)
         var i = start + 2; // Skip ESC [
@@ -1482,8 +1512,8 @@ public class SurfaceRenderContext : Hex1bRenderContext
 
                 if (c == 'm')
                 {
-                    // SGR sequence - parse colors and attributes
-                    ParseSgrSequence(text.Substring(start + 2, i - start - 2));
+                    // SGR sequence - parse colors and attributes without allocating
+                    ParseSgrSequence(text.Slice(start + 2, i - start - 2));
                 }
 
                 return seqLength;
@@ -1497,139 +1527,159 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// <summary>
     /// Parses an SGR (Select Graphic Rendition) sequence.
     /// </summary>
-    private void ParseSgrSequence(string parameters)
+    private void ParseSgrSequence(ReadOnlySpan<char> parameters)
     {
-        if (string.IsNullOrEmpty(parameters))
+        if (parameters.IsEmpty)
         {
             // ESC[m is equivalent to ESC[0m (reset)
             ResetStyle();
             return;
         }
 
-        var parts = parameters.Split(';');
-        var i = 0;
-
-        while (i < parts.Length)
+        var partCount = 1;
+        foreach (var ch in parameters)
         {
-            var part = parts[i];
+            if (ch == ';')
+                partCount++;
+        }
 
-            // Handle colon-separated sub-parameters (e.g., "4:3" for curly underline)
-            if (part.Contains(':'))
+        Range[]? rented = null;
+        Span<Range> parts = partCount <= 32
+            ? stackalloc Range[32]
+            : (rented = ArrayPool<Range>.Shared.Rent(partCount));
+        try
+        {
+            var actualCount = parameters.Split(parts, ';');
+            parts = parts[..actualCount];
+
+            var i = 0;
+            while (i < parts.Length)
             {
-                ParseSgrColonSubParams(part);
+                var part = parameters[parts[i]];
+
+                // Handle colon-separated sub-parameters (e.g., "4:3" for curly underline)
+                if (part.Contains(':'))
+                {
+                    ParseSgrColonSubParams(part);
+                    i++;
+                    continue;
+                }
+
+                if (!int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code))
+                {
+                    i++;
+                    continue;
+                }
+
+                switch (code)
+                {
+                    case 0: // Reset
+                        ResetStyle();
+                        break;
+                    case 1: // Bold
+                        _currentAttributes |= CellAttributes.Bold;
+                        break;
+                    case 2: // Dim
+                        _currentAttributes |= CellAttributes.Dim;
+                        break;
+                    case 3: // Italic
+                        _currentAttributes |= CellAttributes.Italic;
+                        break;
+                    case 4: // Underline (basic - single)
+                        _currentAttributes |= CellAttributes.Underline;
+                        _currentUnderlineStyle = UnderlineStyle.Single;
+                        break;
+                    case 5: // Blink
+                        _currentAttributes |= CellAttributes.Blink;
+                        break;
+                    case 7: // Reverse
+                        _currentAttributes |= CellAttributes.Reverse;
+                        break;
+                    case 8: // Hidden
+                        _currentAttributes |= CellAttributes.Hidden;
+                        break;
+                    case 9: // Strikethrough
+                        _currentAttributes |= CellAttributes.Strikethrough;
+                        break;
+                    case 21: // Double underline (ECMA-48)
+                        _currentAttributes |= CellAttributes.Underline;
+                        _currentUnderlineStyle = UnderlineStyle.Double;
+                        break;
+                    case 22: // Normal intensity (not bold, not dim)
+                        _currentAttributes &= ~(CellAttributes.Bold | CellAttributes.Dim);
+                        break;
+                    case 23: // Not italic
+                        _currentAttributes &= ~CellAttributes.Italic;
+                        break;
+                    case 24: // Not underlined
+                        _currentAttributes &= ~CellAttributes.Underline;
+                        _currentUnderlineStyle = UnderlineStyle.None;
+                        _currentUnderlineColor = null;
+                        break;
+                    case 25: // Not blinking
+                        _currentAttributes &= ~CellAttributes.Blink;
+                        break;
+                    case 27: // Not reversed
+                        _currentAttributes &= ~CellAttributes.Reverse;
+                        break;
+                    case 28: // Not hidden
+                        _currentAttributes &= ~CellAttributes.Hidden;
+                        break;
+                    case 29: // Not strikethrough
+                        _currentAttributes &= ~CellAttributes.Strikethrough;
+                        break;
+                    case 38: // Foreground color (extended)
+                        i = ParseExtendedColor(parameters, parts, i, isForeground: true);
+                        break;
+                    case 39: // Default foreground
+                        _currentForeground = null;
+                        break;
+                    case 48: // Background color (extended)
+                        i = ParseExtendedColor(parameters, parts, i, isForeground: false);
+                        break;
+                    case 49: // Default background
+                        _currentBackground = null;
+                        break;
+                    case 53: // Overline
+                        _currentAttributes |= CellAttributes.Overline;
+                        break;
+                    case 55: // Not overlined
+                        _currentAttributes &= ~CellAttributes.Overline;
+                        break;
+                    case 58: // Underline color (extended - semicolon syntax)
+                        i = ParseUnderlineColor(parameters, parts, i);
+                        break;
+                    case 59: // Default underline color
+                        _currentUnderlineColor = null;
+                        break;
+                    default:
+                        // Handle basic 16 colors (30-37 fg, 40-47 bg, 90-97 bright fg, 100-107 bright bg)
+                        if (code >= 30 && code <= 37)
+                        {
+                            _currentForeground = GetBasicColor(code - 30);
+                        }
+                        else if (code >= 40 && code <= 47)
+                        {
+                            _currentBackground = GetBasicColor(code - 40);
+                        }
+                        else if (code >= 90 && code <= 97)
+                        {
+                            _currentForeground = GetBrightColor(code - 90);
+                        }
+                        else if (code >= 100 && code <= 107)
+                        {
+                            _currentBackground = GetBrightColor(code - 100);
+                        }
+                        break;
+                }
+
                 i++;
-                continue;
             }
-
-            if (!int.TryParse(part, out var code))
-            {
-                i++;
-                continue;
-            }
-
-            switch (code)
-            {
-                case 0: // Reset
-                    ResetStyle();
-                    break;
-                case 1: // Bold
-                    _currentAttributes |= CellAttributes.Bold;
-                    break;
-                case 2: // Dim
-                    _currentAttributes |= CellAttributes.Dim;
-                    break;
-                case 3: // Italic
-                    _currentAttributes |= CellAttributes.Italic;
-                    break;
-                case 4: // Underline (basic — single)
-                    _currentAttributes |= CellAttributes.Underline;
-                    _currentUnderlineStyle = UnderlineStyle.Single;
-                    break;
-                case 5: // Blink
-                    _currentAttributes |= CellAttributes.Blink;
-                    break;
-                case 7: // Reverse
-                    _currentAttributes |= CellAttributes.Reverse;
-                    break;
-                case 8: // Hidden
-                    _currentAttributes |= CellAttributes.Hidden;
-                    break;
-                case 9: // Strikethrough
-                    _currentAttributes |= CellAttributes.Strikethrough;
-                    break;
-                case 21: // Double underline (ECMA-48)
-                    _currentAttributes |= CellAttributes.Underline;
-                    _currentUnderlineStyle = UnderlineStyle.Double;
-                    break;
-                case 22: // Normal intensity (not bold, not dim)
-                    _currentAttributes &= ~(CellAttributes.Bold | CellAttributes.Dim);
-                    break;
-                case 23: // Not italic
-                    _currentAttributes &= ~CellAttributes.Italic;
-                    break;
-                case 24: // Not underlined
-                    _currentAttributes &= ~CellAttributes.Underline;
-                    _currentUnderlineStyle = UnderlineStyle.None;
-                    _currentUnderlineColor = null;
-                    break;
-                case 25: // Not blinking
-                    _currentAttributes &= ~CellAttributes.Blink;
-                    break;
-                case 27: // Not reversed
-                    _currentAttributes &= ~CellAttributes.Reverse;
-                    break;
-                case 28: // Not hidden
-                    _currentAttributes &= ~CellAttributes.Hidden;
-                    break;
-                case 29: // Not strikethrough
-                    _currentAttributes &= ~CellAttributes.Strikethrough;
-                    break;
-                case 38: // Foreground color (extended)
-                    i = ParseExtendedColor(parts, i, isForeground: true);
-                    break;
-                case 39: // Default foreground
-                    _currentForeground = null;
-                    break;
-                case 48: // Background color (extended)
-                    i = ParseExtendedColor(parts, i, isForeground: false);
-                    break;
-                case 49: // Default background
-                    _currentBackground = null;
-                    break;
-                case 53: // Overline
-                    _currentAttributes |= CellAttributes.Overline;
-                    break;
-                case 55: // Not overlined
-                    _currentAttributes &= ~CellAttributes.Overline;
-                    break;
-                case 58: // Underline color (extended — semicolon syntax)
-                    i = ParseUnderlineColor(parts, i);
-                    break;
-                case 59: // Default underline color
-                    _currentUnderlineColor = null;
-                    break;
-                default:
-                    // Handle basic 16 colors (30-37 fg, 40-47 bg, 90-97 bright fg, 100-107 bright bg)
-                    if (code >= 30 && code <= 37)
-                    {
-                        _currentForeground = GetBasicColor(code - 30);
-                    }
-                    else if (code >= 40 && code <= 47)
-                    {
-                        _currentBackground = GetBasicColor(code - 40);
-                    }
-                    else if (code >= 90 && code <= 97)
-                    {
-                        _currentForeground = GetBrightColor(code - 90);
-                    }
-                    else if (code >= 100 && code <= 107)
-                    {
-                        _currentBackground = GetBrightColor(code - 100);
-                    }
-                    break;
-            }
-
-            i++;
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<Range>.Shared.Return(rented);
         }
     }
 
@@ -1637,16 +1687,19 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// Handles SGR parameters with colon-separated sub-parameters (e.g., "4:3" for curly underline,
     /// "58:2:R:G:B" for underline color).
     /// </summary>
-    private void ParseSgrColonSubParams(string part)
+    private void ParseSgrColonSubParams(ReadOnlySpan<char> part)
     {
-        var subs = part.Split(':');
-        if (subs.Length < 1 || !int.TryParse(subs[0], out var code))
+        Span<Range> subs = stackalloc Range[8];
+        var subCount = part.Split(subs, ':');
+        subs = subs[..subCount];
+
+        if (subs.Length < 1 || !int.TryParse(part[subs[0]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var code))
             return;
 
         switch (code)
         {
             case 4: // Underline with style sub-parameter
-                if (subs.Length >= 2 && int.TryParse(subs[1], out var underlineStyle))
+                if (subs.Length >= 2 && int.TryParse(part[subs[1]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var underlineStyle))
                 {
                     if (underlineStyle == 0)
                     {
@@ -1670,7 +1723,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
                 break;
 
             case 58: // Underline color (colon syntax: 58:2:R:G:B or 58:2:CS:R:G:B)
-                ParseColonUnderlineColor(subs);
+                ParseColonUnderlineColor(part, subs);
                 break;
         }
     }
@@ -1678,57 +1731,56 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// <summary>
     /// Parses underline color from colon-separated sub-parameters (58:2:R:G:B or 58:2:CS:R:G:B).
     /// </summary>
-    private void ParseColonUnderlineColor(string[] subs)
+    private void ParseColonUnderlineColor(ReadOnlySpan<char> part, ReadOnlySpan<Range> subs)
     {
         if (subs.Length < 3) return;
-        if (!int.TryParse(subs[1], out var colorType)) return;
+        if (!int.TryParse(part[subs[1]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var colorType)) return;
 
         if (colorType == 2) // RGB
         {
             // Format: 58:2:R:G:B or 58:2:CS:R:G:B (CS = colorspace, optional)
             int r, g, b;
             if (subs.Length >= 5 &&
-                int.TryParse(subs[2], out r) &&
-                int.TryParse(subs[3], out g) &&
-                int.TryParse(subs[4], out b) &&
+                int.TryParse(part[subs[2]], NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
+                int.TryParse(part[subs[3]], NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
+                int.TryParse(part[subs[4]], NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
                 r is >= 0 and <= 255 && g is >= 0 and <= 255 && b is >= 0 and <= 255)
             {
                 _currentUnderlineColor = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
             }
             else if (subs.Length >= 6 &&
-                int.TryParse(subs[3], out r) &&
-                int.TryParse(subs[4], out g) &&
-                int.TryParse(subs[5], out b) &&
+                int.TryParse(part[subs[3]], NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
+                int.TryParse(part[subs[4]], NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
+                int.TryParse(part[subs[5]], NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
                 r is >= 0 and <= 255 && g is >= 0 and <= 255 && b is >= 0 and <= 255)
             {
-                // 58:2:CS:R:G:B — skip colorspace index
+                // 58:2:CS:R:G:B - skip colorspace index
                 _currentUnderlineColor = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
             }
         }
         else if (colorType == 5 && subs.Length >= 3) // 256-color
         {
-            // 256-color underline is rare; store as-is would require palette lookup.
-            // Skip for now — RGB (type 2) is the common path.
+            // 256-color underline is rare; RGB (type 2) is the common path.
         }
     }
 
     /// <summary>
     /// Parses underline color from semicolon-separated parameters (58;2;R;G;B or 58;5;N).
     /// </summary>
-    private int ParseUnderlineColor(string[] parts, int index)
+    private int ParseUnderlineColor(ReadOnlySpan<char> parameters, ReadOnlySpan<Range> parts, int index)
     {
         if (index + 1 >= parts.Length)
             return index;
 
-        if (!int.TryParse(parts[index + 1], out var colorType))
+        if (!int.TryParse(parameters[parts[index + 1]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var colorType))
             return index;
 
         if (colorType == 2 && index + 4 < parts.Length)
         {
             // 58;2;R;G;B
-            if (int.TryParse(parts[index + 2], out var r) &&
-                int.TryParse(parts[index + 3], out var g) &&
-                int.TryParse(parts[index + 4], out var b) &&
+            if (int.TryParse(parameters[parts[index + 2]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var r) &&
+                int.TryParse(parameters[parts[index + 3]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var g) &&
+                int.TryParse(parameters[parts[index + 4]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var b) &&
                 r is >= 0 and <= 255 && g is >= 0 and <= 255 && b is >= 0 and <= 255)
             {
                 _currentUnderlineColor = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
@@ -1737,7 +1789,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
         }
         else if (colorType == 5 && index + 2 < parts.Length)
         {
-            // 256-color underline — rare, skip for now
+            // 256-color underline - rare, skip for now
             return index + 2;
         }
 
@@ -1747,20 +1799,20 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// <summary>
     /// Parses extended color (256-color or 24-bit RGB).
     /// </summary>
-    private int ParseExtendedColor(string[] parts, int index, bool isForeground)
+    private int ParseExtendedColor(ReadOnlySpan<char> parameters, ReadOnlySpan<Range> parts, int index, bool isForeground)
     {
         if (index + 1 >= parts.Length)
             return index;
 
-        if (!int.TryParse(parts[index + 1], out var colorType))
+        if (!int.TryParse(parameters[parts[index + 1]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var colorType))
             return index;
 
         if (colorType == 2 && index + 4 < parts.Length)
         {
             // 24-bit RGB: 38;2;r;g;b or 48;2;r;g;b
-            if (int.TryParse(parts[index + 2], out var r) &&
-                int.TryParse(parts[index + 3], out var g) &&
-                int.TryParse(parts[index + 4], out var b))
+            if (int.TryParse(parameters[parts[index + 2]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var r) &&
+                int.TryParse(parameters[parts[index + 3]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var g) &&
+                int.TryParse(parameters[parts[index + 4]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var b))
             {
                 var color = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
                 if (isForeground)
@@ -1773,7 +1825,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
         else if (colorType == 5 && index + 2 < parts.Length)
         {
             // 256-color: 38;5;n or 48;5;n
-            if (int.TryParse(parts[index + 2], out var colorIndex))
+            if (int.TryParse(parameters[parts[index + 2]], NumberStyles.Integer, CultureInfo.InvariantCulture, out var colorIndex))
             {
                 var color = Get256Color(colorIndex);
                 if (isForeground)
@@ -1795,7 +1847,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// where ST is either ESC \ or BEL (\x07)
     /// An empty URI ends the hyperlink.
     /// </remarks>
-    private int ParseOscSequence(string text, int start)
+    private int ParseOscSequence(ReadOnlySpan<char> text, int start)
     {
         var i = start + 2; // Skip ESC ]
         var contentStart = i;
@@ -1823,7 +1875,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
         if (contentEnd < 0)
             return 0; // Incomplete sequence
 
-        var content = text.Substring(contentStart, contentEnd - contentStart);
+        var content = text.Slice(contentStart, contentEnd - contentStart);
 
         // Parse OSC command number
         var firstSemicolon = content.IndexOf(';');
@@ -1836,7 +1888,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
         var command = content[..firstSemicolon];
 
         // Handle OSC 8 (hyperlinks)
-        if (command == "8")
+        if (command.SequenceEqual("8"))
         {
             // Format: 8;params;URI
             var rest = content[(firstSemicolon + 1)..];
@@ -1844,10 +1896,8 @@ public class SurfaceRenderContext : Hex1bRenderContext
 
             if (secondSemicolon >= 0)
             {
-                var parameters = rest[..secondSemicolon];
-                var uri = rest[(secondSemicolon + 1)..];
-
-                if (string.IsNullOrEmpty(uri))
+                var uriSpan = rest[(secondSemicolon + 1)..];
+                if (uriSpan.IsEmpty)
                 {
                     // Empty URI ends the hyperlink
                     _currentHyperlink?.Release();
@@ -1856,6 +1906,8 @@ public class SurfaceRenderContext : Hex1bRenderContext
                 else
                 {
                     // Start a new hyperlink
+                    var parameters = rest[..secondSemicolon].ToString();
+                    var uri = uriSpan.ToString();
                     _currentHyperlink?.Release(); // Release any previous
                     _currentHyperlink = _trackedObjects.GetOrCreateHyperlink(uri, parameters);
                 }
@@ -1868,7 +1920,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// <summary>
     /// Skips a DCS sequence (ESC P ... ST).
     /// </summary>
-    private static int SkipDcsSequence(string text, int start)
+    private static int SkipDcsSequence(ReadOnlySpan<char> text, int start)
     {
         var i = start + 2;
         while (i < text.Length)
@@ -1884,7 +1936,7 @@ public class SurfaceRenderContext : Hex1bRenderContext
     /// <summary>
     /// Skips an APC sequence (ESC _ ... ST).
     /// </summary>
-    private static int SkipApcSequence(string text, int start)
+    private static int SkipApcSequence(ReadOnlySpan<char> text, int start)
     {
         var i = start + 2;
         while (i < text.Length)
