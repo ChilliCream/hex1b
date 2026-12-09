@@ -14,6 +14,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private int _childPid = -1;
     private bool _disposed;
     private readonly object _lifecycleLock = new();
+    private readonly object _readLock = new();
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private readonly TimeSpan _startupTimeout;
     private readonly TimeProvider _timeProvider;
@@ -22,10 +23,13 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private Task? _disposeTask;
     private int? _exitStatus;
     private bool _childReaped;
+    private bool _pollerUsed;
+    private readonly TaskCompletionSource<int> _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly byte[] _readBuffer = new byte[4096];
     
     public int ProcessId => _childPid;
     internal int MasterFileDescriptor => _masterFd;
+    internal bool IsDisposedForPoller => _disposed;
 
     public UnixPtyHandle(TimeSpan? startupTimeout = null)
         : this(startupTimeout ?? UnixPtyStartupOptions.DefaultTimeout, TimeProvider.System, new NativeUnixPtyStartupInterop())
@@ -187,55 +191,77 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         return fileName;
     }
     
-    public async ValueTask<ReadOnlyMemory<byte>> ReadAsync(CancellationToken ct)
+    public ValueTask<ReadOnlyMemory<byte>> ReadAsync(CancellationToken ct)
     {
-        if (_masterFd < 0 || _disposed)
-            return ReadOnlyMemory<byte>.Empty;
-        
-        try
-        {
-            return await Task.Run(() =>
-            {
-                while (!ct.IsCancellationRequested)
-                {
-                    var pollFd = new PollFd { fd = _masterFd, events = POLLIN };
-                    int result = poll(ref pollFd, 1, 100);
-                    
-                    if (result < 0)
-                    {
-                        int errno = Marshal.GetLastPInvokeError();
-                        if (errno == 4) continue; // EINTR
-                        return ReadOnlyMemory<byte>.Empty;
-                    }
-                    
-                    if (result == 0)
-                    {
-                        if (!IsChildRunning(_childPid))
-                            return ReadOnlyMemory<byte>.Empty;
-                        continue;
-                    }
-                    
-                    if ((pollFd.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
-                    {
-                        nint bytesRead = read(_masterFd, _readBuffer, (nuint)_readBuffer.Length);
-                        if (bytesRead <= 0)
-                            return ReadOnlyMemory<byte>.Empty;
-                        
-                        var resultBuf = new byte[bytesRead];
-                        Array.Copy(_readBuffer, resultBuf, (int)bytesRead);
-                        
-                        return new ReadOnlyMemory<byte>(resultBuf);
-                    }
+        if (ct.IsCancellationRequested)
+            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
 
-                    // POLLNVAL: the descriptor is not open.
-                    return ReadOnlyMemory<byte>.Empty;
-                }
-                return ReadOnlyMemory<byte>.Empty;
-            }, ct);
-        }
-        catch (OperationCanceledException)
+        int fd;
+        lock (_readLock)
         {
-            return ReadOnlyMemory<byte>.Empty;
+            fd = _masterFd;
+            if (fd < 0 || _disposed)
+                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+
+            // Non-blocking check avoids bouncing ready PTY data through the background poller.
+            var pollFd = new PollFd { fd = fd, events = POLLIN };
+            int result = poll(ref pollFd, 1, 0);
+            if (result < 0)
+            {
+                if (Marshal.GetLastPInvokeError() != 4) // !EINTR
+                    return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+            }
+            else if (result > 0)
+            {
+                if ((pollFd.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+                    return ValueTask.FromResult(ReadReadyFdLocked(fd, _readBuffer));
+
+                // POLLNVAL: the descriptor is not open.
+                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+            }
+            else if (!IsChildRunning(_childPid))
+            {
+                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+            }
+
+            _pollerUsed = true;
+        }
+
+        return UnixPtyPoller.Shared.EnqueueReadAsync(this, fd, ct);
+    }
+
+    internal ReadOnlyMemory<byte> ReadReadyFd(int expectedFd, byte[] buffer)
+    {
+        lock (_readLock)
+        {
+            if (_disposed || _masterFd != expectedFd || expectedFd < 0)
+                return ReadOnlyMemory<byte>.Empty;
+
+            return ReadReadyFdLocked(expectedFd, buffer);
+        }
+    }
+
+    internal bool IsChildAliveForRead()
+        => !_disposed && IsChildRunning(_childPid);
+
+    private static ReadOnlyMemory<byte> ReadReadyFdLocked(int fd, byte[] buffer)
+    {
+        while (true)
+        {
+            nint bytesRead = read(fd, buffer, (nuint)buffer.Length);
+            if (bytesRead < 0)
+            {
+                if (Marshal.GetLastPInvokeError() == 4) // EINTR
+                    continue;
+                return ReadOnlyMemory<byte>.Empty;
+            }
+
+            if (bytesRead == 0)
+                return ReadOnlyMemory<byte>.Empty;
+
+            var resultBuf = new byte[bytesRead];
+            Array.Copy(buffer, resultBuf, (int)bytesRead);
+            return new ReadOnlyMemory<byte>(resultBuf);
         }
     }
     
@@ -281,11 +307,16 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     
     public void Kill(int signal = 15)
     {
+        bool wakePoller;
         lock (_lifecycleLock)
         {
             if (_childPid > 0 && !_childReaped)
                 _ = KillProcess(_childPid, signal);
+            wakePoller = _pollerUsed;
         }
+
+        if (wakePoller)
+            UnixPtyPoller.Shared.Wake();
     }
     
     private static bool IsChildRunning(int pid)
@@ -295,35 +326,59 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     
     public async Task<int> WaitForExitAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        if (ct.IsCancellationRequested)
+            return -1;
+
+        if (TryPollExitNonBlocking() || _exitTcs.Task.IsCompleted)
+            return await _exitTcs.Task.ConfigureAwait(false);
+
+        lock (_lifecycleLock)
         {
-            lock (_lifecycleLock)
-            {
-                if (_exitStatus is { } exitStatus)
-                    return exitStatus;
-                if (_childPid <= 0)
-                    return -1;
-                var result = pty_wait(_childPid, 100, out var status);
-                if (result == 0)
-                {
-                    _childReaped = true;
-                    _exitStatus = status;
-                    return status;
-                }
-                if (result < 0)
-                {
-                    var error = Marshal.GetLastPInvokeError();
-                    if (error == 4)
-                        continue;
-                    if (error == 10) // ECHILD: another owner has already reaped it.
-                        _childReaped = true;
-                    return -1;
-                }
-            }
-            await Task.Delay(10, ct);
+            _pollerUsed = true;
         }
-        
-        return -1;
+
+        UnixPtyPoller.Shared.RegisterExitWatcher(this);
+        return await _exitTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    internal bool TryPollExitNonBlocking()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_exitStatus is { } exitStatus)
+            {
+                _exitTcs.TrySetResult(exitStatus);
+                return true;
+            }
+
+            if (_childPid <= 0)
+            {
+                _exitTcs.TrySetResult(-1);
+                return true;
+            }
+
+            var result = pty_wait(_childPid, 0, out var status);
+            if (result == 0)
+            {
+                _childReaped = true;
+                _exitStatus = status;
+                _exitTcs.TrySetResult(status);
+                return true;
+            }
+
+            if (result < 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error == 4) // EINTR
+                    return false;
+                if (error == 10) // ECHILD: another owner has already reaped it.
+                    _childReaped = true;
+                _exitTcs.TrySetResult(-1);
+                return true;
+            }
+
+            return false;
+        }
     }
     
     public ValueTask DisposeAsync()
@@ -348,14 +403,25 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
                 await _startupTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             UnixPtyStartupHandles handles;
+            bool pollerUsed;
             lock (_lifecycleLock)
             {
                 handles = new(_masterFd, _childReaped ? -1 : _childPid, -1);
                 _masterFd = -1;
                 _childPid = -1;
+                pollerUsed = _pollerUsed;
             }
+
+            if (pollerUsed)
+                UnixPtyPoller.Shared.UnregisterHandle(this);
+
+            // Wait for any in-flight non-blocking fast-path read to exit before closing masterFd.
+            lock (_readLock) { }
+
             if (handles.MasterFd >= 0 || handles.ChildPid > 0)
                 _startupInterop.Abort(handles);
+
+            _exitTcs.TrySetResult(-1);
         }
         finally
         {

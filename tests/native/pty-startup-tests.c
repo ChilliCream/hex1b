@@ -520,6 +520,49 @@ static void closed_stdio_case(void)
     untrack(tester);
 }
 
+static void wakeup_pipe_and_zero_wait_case(void)
+{
+    int read_fd = 99, write_fd = 99;
+    CHECK(hex1b_create_wakeup_pipe(&read_fd, NULL) == -1 && errno == EINVAL && read_fd == -1);
+    CHECK(hex1b_create_wakeup_pipe(&read_fd, &write_fd) == 0);
+    CHECK(read_fd > 2 && write_fd > 2);
+    CHECK(fcntl(read_fd, F_GETFD) & FD_CLOEXEC);
+    CHECK(fcntl(write_fd, F_GETFD) & FD_CLOEXEC);
+    CHECK(fcntl(read_fd, F_GETFL) & O_NONBLOCK);
+    CHECK(fcntl(write_fd, F_GETFL) & O_NONBLOCK);
+    char ping = 1;
+    CHECK(write(write_fd, &ping, 1) == 1);
+    char pong = 0;
+    CHECK(read(read_fd, &pong, 1) == 1 && pong == 1);
+    CHECK(read(read_fd, &pong, 1) == -1 && errno == EAGAIN);
+    close(read_fd);
+    close(write_fd);
+
+    int pipefd[2];
+    CHECK(pipe(pipefd) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        close(pipefd[1]);
+        char ch;
+        while (read(pipefd[0], &ch, 1) < 0 && errno == EINTR) {}
+        _exit(42);
+    }
+    track(child);
+    close(pipefd[0]);
+    int status = -1;
+    CHECK(hex1b_wait(child, 0, &status) == 1);
+    close(pipefd[1]);
+    for (int i = 0; i < 200; ++i) {
+        int r = hex1b_wait(child, 0, &status);
+        if (r == 0) break;
+        CHECK(r == 1);
+        usleep(5000);
+    }
+    CHECK(status == 42);
+    untrack(child);
+}
+
 int main(int argc, char** argv)
 {
     CHECK(argc == 2 && realpath(argv[1], target) != NULL);
@@ -568,6 +611,7 @@ int main(int argc, char** argv)
     abort_pending_case();
     abort_reaped_case();
     closed_stdio_case();
+    wakeup_pipe_and_zero_wait_case();
     CHECK(descriptor_count() == baseline);
     CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     CHECK(chmod("denied", 0700) == 0);
