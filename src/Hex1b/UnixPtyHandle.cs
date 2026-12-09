@@ -10,9 +10,9 @@ namespace Hex1b;
 /// </summary>
 internal sealed partial class UnixPtyHandle : IPtyHandle
 {
-    private int _masterFd = -1;
-    private int _childPid = -1;
-    private bool _disposed;
+    private volatile int _masterFd = -1;
+    private volatile int _childPid = -1;
+    private volatile bool _disposed;
     private readonly object _lifecycleLock = new();
     private readonly object _readLock = new();
     private readonly CancellationTokenSource _lifetimeCancellation = new();
@@ -23,7 +23,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private Task? _disposeTask;
     private int? _exitStatus;
     private bool _childReaped;
-    private bool _pollerUsed;
+    private volatile bool _pollerUsed;
     private readonly TaskCompletionSource<int> _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly byte[] _readBuffer = new byte[4096];
     
@@ -412,11 +412,15 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
                 pollerUsed = _pollerUsed;
             }
 
+            // Wait for any in-flight non-blocking fast-path read to exit before checking
+            // _pollerUsed again or closing masterFd.
+            lock (_readLock)
+            {
+                pollerUsed = pollerUsed || _pollerUsed;
+            }
+
             if (pollerUsed)
                 UnixPtyPoller.Shared.UnregisterHandle(this);
-
-            // Wait for any in-flight non-blocking fast-path read to exit before closing masterFd.
-            lock (_readLock) { }
 
             if (handles.MasterFd >= 0 || handles.ChildPid > 0)
                 _startupInterop.Abort(handles);
