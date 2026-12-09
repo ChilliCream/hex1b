@@ -357,6 +357,71 @@ public class LayoutNodeAnsiClippingTests
         Assert.AreEqual(300 * 2 + 100, AnsiString.VisibleLength(text));
     }
 
+    [TestMethod]
+    public void WriteClippedAndClipString_HotPaths_DoNotAllocateManagedMemory()
+    {
+        var surface = new Hex1b.Surfaces.Surface(100, 4);
+        var context = new Hex1b.Surfaces.SurfaceRenderContext(surface);
+        var clip = new RectLayoutProvider(new Rect(0, 0, 80, 1));
+        context.CurrentLayoutProvider = clip;
+        var narrowClip = new RectLayoutProvider(new Rect(20, 0, 40, 1));
+        var narrowContext = new Hex1b.Surfaces.SurfaceRenderContext(surface);
+        narrowContext.CurrentLayoutProvider = narrowClip;
+
+        var asciiLine = "\x1b[38;2;200;120;40;48;2;20;20;20m"
+            + string.Concat(Enumerable.Repeat("The quick brown fox jumps over ", 3))[..80]
+            + "\x1b[0m";
+        const string unit = "\u4F60\u597D" + "e\u0301" + "\U0001F600" + "\U0001F468\u200D\U0001F469\u200D\U0001F467" + "a\u0308";
+        var graphemeLine = "\x1b[38;2;80;200;120m"
+            + string.Concat(Enumerable.Repeat(unit, 8))
+            + "\x1b[0m";
+
+        // Warm up JIT and per-thread caches.
+        _ = LayoutProviderHelper.ClipString(clip, 0, 0, graphemeLine);
+        _ = DisplayWidth.SliceByDisplayWidthWithAnsi(graphemeLine, 0, 80);
+        context.WriteClipped(0, 0, asciiLine);
+        context.WriteClipped(0, 0, graphemeLine);
+        narrowContext.WriteClipped(0, 0, asciiLine);
+        narrowContext.WriteClipped(0, 0, graphemeLine);
+
+        Assert.AreEqual(0L, MeasureAllocatedBytes(() => LayoutProviderHelper.ClipString(clip, 0, 0, graphemeLine)));
+        Assert.AreEqual(0L, MeasureAllocatedBytes(() => DisplayWidth.SliceByDisplayWidthWithAnsi(graphemeLine, 0, 80)));
+        Assert.AreEqual(0L, MeasureAllocatedBytes(() => context.WriteClipped(0, 0, asciiLine)));
+        Assert.AreEqual(0L, MeasureAllocatedBytes(() => context.WriteClipped(0, 0, graphemeLine)));
+        Assert.AreEqual(0L, MeasureAllocatedBytes(() => narrowContext.WriteClipped(0, 0, asciiLine)));
+        Assert.AreEqual(0L, MeasureAllocatedBytes(() => narrowContext.WriteClipped(0, 0, graphemeLine)));
+    }
+
+    [TestMethod]
+    public void WriteToSurface_ExtendedSgrAndOsc8HyperlinkReset_PreserveFormatting()
+    {
+        var surface = new Hex1b.Surfaces.Surface(40, 2);
+        var context = new Hex1b.Surfaces.SurfaceRenderContext(surface);
+
+        // Long SGR (> 32 parameters), colon underline style/color, 256-color, and OSC 8 reset.
+        var longSgr = "\x1b[" + string.Join(';', Enumerable.Repeat("1", 35)) + ";4:3;58:2:10:20:30;38;5;196;48;2;1;2;3m";
+        context.SetCursorPosition(0, 0);
+        context.Write(longSgr + "\x1b]8;id=1;https://example.com\x1b\\AB\x1b]8;;\x1b\\C\x1b[0m");
+
+        var cellA = surface[0, 0];
+        var cellC = surface[2, 0];
+        Assert.AreEqual("A", cellA.Character);
+        Assert.IsTrue(cellA.Attributes.HasFlag(CellAttributes.Bold));
+        Assert.AreEqual(UnderlineStyle.Curly, cellA.UnderlineStyle);
+        Assert.AreEqual(Hex1b.Theming.Hex1bColor.FromRgb(10, 20, 30), cellA.UnderlineColor);
+        Assert.IsNotNull(cellA.Hyperlink);
+        Assert.AreEqual("https://example.com", cellA.Hyperlink.Data.Uri);
+        Assert.AreEqual("C", cellC.Character);
+        Assert.IsNull(cellC.Hyperlink);
+    }
+
+    private static long MeasureAllocatedBytes(Action action)
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        action();
+        return GC.GetAllocatedBytesForCurrentThread() - before;
+    }
+
     private static void AssertValidAnsiCsiSequences(string text)
     {
         for (var i = 0; i < text.Length; i++)

@@ -491,52 +491,73 @@ public static class DisplayWidth
         if (string.IsNullOrEmpty(text) || maxColumns <= 0)
             return ("", 0, 0, 0);
 
-        var result = new System.Text.StringBuilder();
-        int currentColumn = 0;
-        int columnsUsed = 0;
-        int paddingBefore = 0;
-        int paddingAfter = 0;
-
-        var enumerator = StringInfo.GetTextElementEnumerator(text);
-        while (enumerator.MoveNext())
+        char[]? rented = null;
+        Span<char> destination = text.Length <= SliceStackBufferLength
+            ? stackalloc char[SliceStackBufferLength]
+            : (rented = ArrayPool<char>.Shared.Rent(text.Length));
+        try
         {
-            var grapheme = (string)enumerator.Current;
-            var graphemeWidth = GetGraphemeWidth(grapheme);
+            var span = text.AsSpan();
+            var written = 0;
+            var currentColumn = 0;
+            var columnsUsed = 0;
+            var paddingBefore = 0;
+            var paddingAfter = 0;
+            var i = 0;
 
-            // Skip graphemes before start column
-            if (currentColumn + graphemeWidth <= startColumn)
+            while (i < span.Length)
             {
-                currentColumn += graphemeWidth;
-                continue;
-            }
+                var graphemeLength = StringInfo.GetNextTextElementLength(span[i..]);
+                var graphemeWidth = GetGraphemeWidth(span.Slice(i, graphemeLength));
 
-            // Check if we're starting in the middle of a wide character
-            if (currentColumn < startColumn && currentColumn + graphemeWidth > startColumn)
-            {
-                // We're cutting into a wide character - need padding
-                paddingBefore = graphemeWidth - (startColumn - currentColumn);
-                currentColumn += graphemeWidth;
-                continue;
-            }
-
-            // Check if adding this grapheme would exceed our limit
-            if (columnsUsed + graphemeWidth > maxColumns)
-            {
-                // Would this grapheme partially fit?
-                if (columnsUsed < maxColumns && graphemeWidth > 1)
+                // Skip graphemes before start column
+                if (currentColumn + graphemeWidth <= startColumn)
                 {
-                    // Wide character doesn't fit - need padding after
-                    paddingAfter = maxColumns - columnsUsed;
+                    currentColumn += graphemeWidth;
+                    i += graphemeLength;
+                    continue;
                 }
-                break;
+
+                // Check if we're starting in the middle of a wide character
+                if (currentColumn < startColumn && currentColumn + graphemeWidth > startColumn)
+                {
+                    // We're cutting into a wide character - need padding
+                    paddingBefore = graphemeWidth - (startColumn - currentColumn);
+                    currentColumn += graphemeWidth;
+                    i += graphemeLength;
+                    continue;
+                }
+
+                // Check if adding this grapheme would exceed our limit
+                if (columnsUsed + graphemeWidth > maxColumns)
+                {
+                    // Would this grapheme partially fit?
+                    if (columnsUsed < maxColumns && graphemeWidth > 1)
+                    {
+                        // Wide character doesn't fit - need padding after
+                        paddingAfter = maxColumns - columnsUsed;
+                    }
+                    break;
+                }
+
+                span.Slice(i, graphemeLength).CopyTo(destination[written..]);
+                written += graphemeLength;
+                columnsUsed += graphemeWidth;
+                currentColumn += graphemeWidth;
+                i += graphemeLength;
             }
 
-            result.Append(grapheme);
-            columnsUsed += graphemeWidth;
-            currentColumn += graphemeWidth;
-        }
+            if (written == 0)
+                return ("", columnsUsed, paddingBefore, paddingAfter);
 
-        return (result.ToString(), columnsUsed, paddingBefore, paddingAfter);
+            var slice = written == text.Length ? text : new string(destination[..written]);
+            return (slice, columnsUsed, paddingBefore, paddingAfter);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -556,19 +577,76 @@ public static class DisplayWidth
         if (string.IsNullOrEmpty(text) || maxColumns <= 0)
             return ("", 0, 0, 0);
 
+        char[]? rented = null;
+        Span<char> destination = text.Length <= SliceStackBufferLength
+            ? stackalloc char[SliceStackBufferLength]
+            : (rented = ArrayPool<char>.Shared.Rent(text.Length));
+        try
+        {
+            SliceByDisplayWidthWithAnsiCore(
+                text,
+                startColumn,
+                maxColumns,
+                destination,
+                out var written,
+                out var columnsUsed,
+                out var paddingBefore,
+                out var paddingAfter,
+                out var isUnchanged);
+
+            if (written == 0)
+                return ("", columnsUsed, paddingBefore, paddingAfter);
+
+            var slice = isUnchanged ? text : new string(destination[..written]);
+            return (slice, columnsUsed, paddingBefore, paddingAfter);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Slices <paramref name="text"/> into <paramref name="destination"/> (which must be at least
+    /// <c>text.Length</c> chars long) without heap allocations, setting <paramref name="isUnchanged"/>
+    /// when the resulting slice equals <paramref name="text"/> verbatim.
+    /// </summary>
+    internal static void SliceByDisplayWidthWithAnsiCore(
+        string text,
+        int startColumn,
+        int maxColumns,
+        Span<char> destination,
+        out int written,
+        out int columnsUsed,
+        out int paddingBefore,
+        out int paddingAfter,
+        out bool isUnchanged)
+    {
+        if (string.IsNullOrEmpty(text) || maxColumns <= 0)
+        {
+            written = 0;
+            columnsUsed = 0;
+            paddingBefore = 0;
+            paddingAfter = 0;
+            isUnchanged = false;
+            return;
+        }
+
         if (AnsiString.TryMeasurePlainAscii(text, out _))
-            return SliceAsciiWithAnsi(text, startColumn, maxColumns);
+        {
+            SliceAsciiWithAnsiCore(text, startColumn, maxColumns, destination, out written, out columnsUsed, out isUnchanged);
+            paddingBefore = 0;
+            paddingAfter = 0;
+            return;
+        }
 
-        // Escape sequences before the first included grapheme are the prefix; the result is empty
-        // until that grapheme is reached, so one builder holds prefix and result in order.
-        var result = t_sliceBuilder ??= new StringBuilder(256);
-        result.Clear();
-
-        int currentColumn = 0;
-        int columnsUsed = 0;
-        int paddingBefore = 0;
-        int paddingAfter = 0;
-        bool started = false;
+        written = 0;
+        var currentColumn = 0;
+        columnsUsed = 0;
+        paddingBefore = 0;
+        paddingAfter = 0;
+        var started = false;
 
         // True while i is known to be a grapheme boundary of the whole text. The original
         // implementation looked every grapheme up by index in an enumeration of the whole text
@@ -576,9 +654,9 @@ public static class DisplayWidth
         // happen right after an escape sequence (the sequence's last character is segmented with
         // what follows it), so the cheap forward segmentation is used while the boundary is
         // known and the lookup by index only until a boundary is found again.
-        bool atBoundary = true;
+        var atBoundary = true;
 
-        int i = 0;
+        var i = 0;
         while (i < text.Length)
         {
             // CSI sequences (ESC [ ... final byte) and OSC sequences (ESC ] ... ST, where ST is
@@ -586,7 +664,9 @@ public static class DisplayWidth
             if (text[i] == '\x1b' && i + 1 < text.Length && (text[i + 1] == '[' || text[i + 1] == ']'))
             {
                 var sequenceEnd = text[i + 1] == '[' ? SkipCsiSequence(text, i) : SkipOscSequence(text, i);
-                result.Append(text, i, sequenceEnd - i);
+                var length = sequenceEnd - i;
+                text.AsSpan(i, length).CopyTo(destination[written..]);
+                written += length;
                 i = sequenceEnd;
                 atBoundary = IsGraphemeBoundaryAfterSequence(text, i);
                 continue;
@@ -647,7 +727,8 @@ public static class DisplayWidth
             }
 
             started = true;
-            result.Append(text, i, graphemeLength);
+            text.AsSpan(i, graphemeLength).CopyTo(destination[written..]);
+            written += graphemeLength;
             columnsUsed += graphemeWidth;
             currentColumn += graphemeWidth;
             i += graphemeLength;
@@ -655,14 +736,16 @@ public static class DisplayWidth
 
         // The loop only stops at a grapheme, never at an escape sequence, so there are no
         // trailing sequences to collect.
-        var slice = started ? result.ToString() : "";
-        if (result.Capacity > MaxCachedSliceBuilderCapacity)
-            t_sliceBuilder = null;
+        if (!started)
+        {
+            written = 0;
+            isUnchanged = false;
+            return;
+        }
 
-        return (slice, columnsUsed, paddingBefore, paddingAfter);
+        isUnchanged = written == text.Length;
     }
 
-    private const int MaxCachedSliceBuilderCapacity = 4096;
     private const int SliceStackBufferLength = 256;
 
     /// <summary>
@@ -670,65 +753,60 @@ public static class DisplayWidth
     /// (see <see cref="AnsiString.TryMeasurePlainAscii"/>). Every visible character is one column
     /// and a cluster of its own, so no segmentation and no padding are involved.
     /// </summary>
-    private static (string text, int columns, int paddingBefore, int paddingAfter) SliceAsciiWithAnsi(
-        string text, int startColumn, int maxColumns)
+    private static void SliceAsciiWithAnsiCore(
+        string text,
+        int startColumn,
+        int maxColumns,
+        Span<char> destination,
+        out int written,
+        out int columnsUsed,
+        out bool isUnchanged)
     {
-        char[]? rented = null;
-        Span<char> buffer = text.Length <= SliceStackBufferLength
-            ? stackalloc char[SliceStackBufferLength]
-            : (rented = ArrayPool<char>.Shared.Rent(text.Length));
-        try
+        written = 0;
+        var currentColumn = 0;
+        columnsUsed = 0;
+        var i = 0;
+        while (i < text.Length)
         {
-            var written = 0;
-            var currentColumn = 0;
-            var columnsUsed = 0;
-            var i = 0;
-            while (i < text.Length)
+            var c = text[i];
+            if (c == '\x1b')
             {
-                var c = text[i];
-                if (c == '\x1b')
-                {
-                    // Escape sequences are kept without counting columns. Before the first
-                    // included character they form the prefix, which is the same position in
-                    // the output.
-                    var sequenceEnd = text[i + 1] == '[' ? SkipCsiSequence(text, i) : SkipOscSequence(text, i);
-                    text.AsSpan(i, sequenceEnd - i).CopyTo(buffer[written..]);
-                    written += sequenceEnd - i;
-                    i = sequenceEnd;
-                    continue;
-                }
-
-                if (currentColumn < startColumn)
-                {
-                    currentColumn++;
-                    i++;
-                    continue;
-                }
-
-                if (columnsUsed == maxColumns)
-                    break;
-
-                buffer[written++] = c;
-                columnsUsed++;
-                currentColumn++;
-                i++;
+                // Escape sequences are kept without counting columns. Before the first
+                // included character they form the prefix, which is the same position in
+                // the output.
+                var sequenceEnd = text[i + 1] == '[' ? SkipCsiSequence(text, i) : SkipOscSequence(text, i);
+                var length = sequenceEnd - i;
+                text.AsSpan(i, length).CopyTo(destination[written..]);
+                written += length;
+                i = sequenceEnd;
+                continue;
             }
 
-            if (columnsUsed == 0)
-                return ("", 0, 0, 0);
+            if (currentColumn < startColumn)
+            {
+                currentColumn++;
+                i++;
+                continue;
+            }
 
-            var slice = written == text.Length ? text : new string(buffer[..written]);
-            return (slice, columnsUsed, 0, 0);
+            if (columnsUsed == maxColumns)
+                break;
+
+            destination[written++] = c;
+            columnsUsed++;
+            currentColumn++;
+            i++;
         }
-        finally
+
+        if (columnsUsed == 0)
         {
-            if (rented is not null)
-                ArrayPool<char>.Shared.Return(rented);
+            written = 0;
+            isUnchanged = false;
+            return;
         }
-    }
 
-    [ThreadStatic]
-    private static StringBuilder? t_sliceBuilder;
+        isUnchanged = written == text.Length;
+    }
 
     /// <summary>
     /// Returns the index just past a CSI sequence that starts at <paramref name="start"/>

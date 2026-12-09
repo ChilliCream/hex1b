@@ -311,10 +311,60 @@ internal static class AnsiString
             return "";
         }
 
-        return text.Substring(lastPrintableEnd);
+        return text.AsSpan(lastPrintableEnd).IsEmpty ? "" : TrailingEscapeSuffixSpan(text.AsSpan()).ToString();
+    }
+
+    internal static ReadOnlySpan<char> TrailingEscapeSuffixSpan(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty)
+            return ReadOnlySpan<char>.Empty;
+
+        // Find the end index of the last printable character.
+        var lastPrintableEnd = 0;
+        for (var i = 0; i < text.Length;)
+        {
+            if (TryReadCsi(text, i, out var nextIndex))
+            {
+                i = nextIndex;
+                continue;
+            }
+            if (TryReadOsc(text, i, out nextIndex))
+            {
+                i = nextIndex;
+                continue;
+            }
+
+            // Treat any non-escape as printable for our purposes.
+            lastPrintableEnd = i + 1;
+            i++;
+        }
+
+        if (lastPrintableEnd >= text.Length)
+            return ReadOnlySpan<char>.Empty;
+
+        // Ensure suffix contains only full escape sequences (CSI or OSC).
+        for (var i = lastPrintableEnd; i < text.Length;)
+        {
+            if (TryReadCsi(text, i, out var nextIndex))
+            {
+                i = nextIndex;
+                continue;
+            }
+            if (TryReadOsc(text, i, out nextIndex))
+            {
+                i = nextIndex;
+                continue;
+            }
+            return ReadOnlySpan<char>.Empty;
+        }
+
+        return text[lastPrintableEnd..];
     }
 
     private static bool TryReadCsi(string text, int index, out int nextIndex)
+        => TryReadCsi(text.AsSpan(), index, out nextIndex);
+
+    private static bool TryReadCsi(ReadOnlySpan<char> text, int index, out int nextIndex)
     {
         nextIndex = index;
         if (index < 0 || index >= text.Length)
@@ -346,6 +396,9 @@ internal static class AnsiString
     /// ST can be ESC \ or BEL (\x07).
     /// </summary>
     private static bool TryReadOsc(string text, int index, out int nextIndex)
+        => TryReadOsc(text.AsSpan(), index, out nextIndex);
+
+    private static bool TryReadOsc(ReadOnlySpan<char> text, int index, out int nextIndex)
     {
         nextIndex = index;
         if (index < 0 || index >= text.Length)
