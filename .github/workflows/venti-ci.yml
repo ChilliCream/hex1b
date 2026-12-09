@@ -1,13 +1,10 @@
 name: Venti CI
 
-# CI for the Venti fork. Only main-venti matters here, so every pull request that targets it runs the tests, and so does
-# every push to it. The upstream workflows stay untouched so syncing main from mitchdenny/hex1b never conflicts.
+# CI for the Venti fork. Only main-venti matters here, so every pull request that targets it runs the tests
+# (plus manual workflow_dispatch). Upstream workflows stay untouched so syncing main from mitchdenny/hex1b never conflicts.
 
 on:
   pull_request:
-    branches:
-      - main-venti
-  push:
     branches:
       - main-venti
   workflow_dispatch:
