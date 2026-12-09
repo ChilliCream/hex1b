@@ -1,0 +1,88 @@
+name: Venti CI
+
+# CI for the Venti fork. Only main-venti matters here, so every pull request that targets it runs the tests, and so does
+# every push to it. The upstream workflows stay untouched so syncing main from mitchdenny/hex1b never conflicts.
+
+on:
+  pull_request:
+    branches:
+      - main-venti
+  push:
+    branches:
+      - main-venti
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    venti-ci-${{
+      github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)
+      || github.ref_name
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Native AOT prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential clang zlib1g-dev
+
+      - name: Verify macOS Native AOT toolchain
+        if: runner.os == 'macOS'
+        run: xcrun --find clang && xcrun --find ld
+
+      - name: Build native library
+        if: runner.os != 'Windows'
+        working-directory: src/Hex1b/native
+        run: make
+
+      - name: Restore
+        run: |
+          dotnet restore tests/Hex1b.Tests/Hex1b.Tests.csproj
+          dotnet restore tests/Hex1b.Analyzers.Tests/Hex1b.Analyzers.Tests.csproj
+
+      - name: Build
+        run: |
+          dotnet build tests/Hex1b.Tests/Hex1b.Tests.csproj -c Release --no-restore
+          dotnet build tests/Hex1b.Analyzers.Tests/Hex1b.Analyzers.Tests.csproj -c Release --no-restore
+
+      - name: Run tests
+        timeout-minutes: 45
+        env:
+          HEX1B_RUN_NATIVE_AOT_TESTS: '1'
+        run: |
+          dotnet test tests/Hex1b.Tests/Hex1b.Tests.csproj -c Release --no-build \
+            -- --report-trx --report-trx-filename hex1b-tests.trx \
+               --timeout 40m --results-directory ./TestResults
+          dotnet test tests/Hex1b.Analyzers.Tests/Hex1b.Analyzers.Tests.csproj -c Release --no-build \
+            -- --report-trx --report-trx-filename hex1b-analyzers-tests.trx \
+               --results-directory ./TestResults
+
+      - name: Upload test results on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: ./TestResults/
+          if-no-files-found: ignore
