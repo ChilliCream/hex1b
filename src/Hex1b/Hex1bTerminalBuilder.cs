@@ -40,6 +40,7 @@ public sealed class Hex1bTerminalBuilder
     private Func<IHex1bTerminalPresentationAdapter?, Hex1bTerminalBuildContext>? _workloadFactory;
     private readonly List<IHex1bTerminalWorkloadFilter> _workloadFilters = [];
     private readonly List<IHex1bTerminalPresentationFilter> _presentationFilters = [];
+    private readonly List<AsciinemaRecorder> _ownedRecorders = [];
     private Func<Hex1bTerminalBuilder, IHex1bTerminalPresentationAdapter>? _presentationFactory;
     private int _width = 80;
     private int _height = 24;
@@ -956,6 +957,7 @@ public sealed class Hex1bTerminalBuilder
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         var recorder = new AsciinemaRecorder(filePath, options);
         _workloadFilters.Add(recorder);
+        _ownedRecorders.Add(recorder);
         return this;
     }
 
@@ -1002,6 +1004,7 @@ public sealed class Hex1bTerminalBuilder
         var recorder = new AsciinemaRecorder(filePath, options);
         capture(recorder);
         _workloadFilters.Add(recorder);
+        _ownedRecorders.Add(recorder);
         return this;
     }
 
@@ -1245,8 +1248,9 @@ public sealed class Hex1bTerminalBuilder
         var recorder = _workloadFilters.OfType<AsciinemaRecorder>().FirstOrDefault();
         if (recorder == null)
         {
-            recorder = new AsciinemaRecorder(); // idle — not recording until told to
+            recorder = new AsciinemaRecorder(); // idle - not recording until told to
             _workloadFilters.Add(recorder);
+            _ownedRecorders.Add(recorder);
         }
         filter.SetRecorder(recorder);
 
@@ -1593,6 +1597,11 @@ public sealed class Hex1bTerminalBuilder
         foreach (var filter in _presentationFilters)
         {
             options.PresentationFilters.Add(filter);
+        }
+
+        foreach (var recorder in _ownedRecorders)
+        {
+            options.OwnedRecorders.Add(recorder);
         }
 
         return new Hex1bTerminal(options);

@@ -75,6 +75,8 @@ public sealed class Hex1bTerminalOptions
     /// </summary>
     public IList<IHex1bTerminalPresentationFilter> PresentationFilters { get; } = new List<IHex1bTerminalPresentationFilter>();
 
+    internal IList<AsciinemaRecorder> OwnedRecorders { get; } = new List<AsciinemaRecorder>();
+
     /// <summary>
     /// The time provider to use for all time-related operations.
     /// Defaults to <see cref="TimeProvider.System"/> if not specified.
