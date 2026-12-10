@@ -468,11 +468,12 @@ int hex1b_wait(int pid, int timeout_ms, int* out_status)
 
     /* Poll with timeout */
     int elapsed = 0;
-    while (elapsed < timeout_ms) {
+    for (;;) {
         int status;
         int result = waitpid(pid, &status, WNOHANG);
         
         if (result < 0) {
+            if (errno == EINTR) continue;
             return -1;
         }
         
@@ -490,6 +491,10 @@ int hex1b_wait(int pid, int timeout_ms, int* out_status)
             return 0;
         }
 
+        if (elapsed >= timeout_ms) {
+            break;
+        }
+
         /* Sleep 10ms and try again */
         usleep(10000);
         elapsed += 10;
@@ -497,6 +502,37 @@ int hex1b_wait(int pid, int timeout_ms, int* out_status)
 
     /* Timeout */
     return 1;
+}
+
+int hex1b_create_wakeup_pipe(int* out_read_fd, int* out_write_fd)
+{
+    if (out_read_fd != NULL) *out_read_fd = -1;
+    if (out_write_fd != NULL) *out_write_fd = -1;
+    if (out_read_fd == NULL || out_write_fd == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int fds[2] = { -1, -1 };
+    if (startup_pipe(fds) < 0) {
+        int saved_error = errno;
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
+        errno = saved_error;
+        return -1;
+    }
+
+    if (fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) {
+        int saved_error = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = saved_error;
+        return -1;
+    }
+
+    *out_read_fd = fds[0];
+    *out_write_fd = fds[1];
+    return 0;
 }
 
 /**

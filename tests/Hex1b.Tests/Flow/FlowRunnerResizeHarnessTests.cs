@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
@@ -291,8 +292,15 @@ public class FlowRunnerResizeHarnessTests
         Assert.DoesNotContain("\x1b[?7h", perEventWrites);
 
         // Wait for settle and assert DECAWM is re-enabled.
-        await Task.Delay(150);
-        var fullWrites = string.Concat(adapter.SnapshotWritesSince(beforeBurst));
+        var deadline = Stopwatch.StartNew();
+        var fullWrites = "";
+        while (deadline.Elapsed < TimeSpan.FromSeconds(2))
+        {
+            fullWrites = string.Concat(adapter.SnapshotWritesSince(beforeBurst));
+            if (fullWrites.Contains("\x1b[?7h", StringComparison.Ordinal))
+                break;
+            await Task.Delay(20);
+        }
         Assert.Contains("\x1b[?7h", fullWrites);
 
         step!.Complete();
