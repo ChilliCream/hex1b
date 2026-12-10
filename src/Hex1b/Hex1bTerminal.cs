@@ -611,9 +611,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// workload lifecycle.
     /// </para>
     /// <para>
-    /// For builder-owned app and flow workloads, processes and HMP1 workloads, normal completion
-    /// also waits for remaining output to be applied to the terminal and sent to
-    /// the presentation adapter. Cancellation can interrupt this drain.
+    /// For builder-owned app and flow workloads, processes, HMP1, and asciinema file-playback
+    /// workloads, normal completion also waits for remaining output to be applied to the terminal
+    /// and sent to the presentation adapter. Cancellation can interrupt this drain.
     /// </para>
     /// <para>
     /// For terminals created with a raw workload adapter and no run callback, this method
@@ -720,10 +720,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         // graceful exit into an exception by starting a drain with a canceled token.
         if (!ct.IsCancellationRequested && _outputProcessingTask is not null)
         {
-            // Owned app and flow producers close their output before returning. Process and
-            // HMP1 output may trail disconnect, but also reliably reach EOF.
+            // Owned app and flow producers close their output before returning. Process,
+            // HMP1, and asciinema playback output may trail disconnect, but also reliably reach EOF.
             if (_drainOutputToEof ||
-                _workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess or Hmp1WorkloadAdapter)
+                _workload is StandardProcessWorkloadAdapter or Hex1bTerminalChildProcess or Hmp1WorkloadAdapter or AsciinemaFileWorkloadAdapter)
                 await _outputProcessingTask.WaitAsync(ct);
             else
                 await WaitForOutputDrainedAsync(_outputProcessingTask, ct);
@@ -1458,6 +1458,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
                     // Some adapters report cancellation with an empty read; that is not end of output.
                     ct.ThrowIfCancellationRequested();
+
+                    // Asciinema playback can emit empty output events, so it reaches EOF only after its channel completes.
+                    if (_workload is AsciinemaFileWorkloadAdapter { OutputCompleted: false })
+                        continue;
 
                     // An empty read is EOF: the workload ended and all buffered output was read.
                     if (_workload is Hex1bTerminalChildProcess { HasExited: false } child)
