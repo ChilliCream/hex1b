@@ -19,6 +19,8 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private readonly TimeSpan _startupTimeout;
     private readonly TimeProvider _timeProvider;
     private readonly IUnixPtyStartupInterop _startupInterop;
+    private readonly IUnixPtyIoInterop _ioInterop;
+    private int _activeFdUsers;
     private Task? _startupTask;
     private Task? _disposeTask;
     private int? _exitStatus;
@@ -37,10 +39,20 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     }
 
     internal UnixPtyHandle(TimeSpan startupTimeout, TimeProvider timeProvider, IUnixPtyStartupInterop startupInterop)
+        : this(startupTimeout, timeProvider, startupInterop, NativeUnixPtyIoInterop.Instance)
+    {
+    }
+
+    internal UnixPtyHandle(
+        TimeSpan startupTimeout,
+        TimeProvider timeProvider,
+        IUnixPtyStartupInterop startupInterop,
+        IUnixPtyIoInterop ioInterop)
     {
         _startupTimeout = UnixPtyStartupOptions.ValidateTimeout(startupTimeout);
         _timeProvider = timeProvider;
         _startupInterop = startupInterop;
+        _ioInterop = ioInterop;
     }
     
     public Task StartAsync(
@@ -267,42 +279,172 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     
     public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
     {
-        if (_masterFd < 0 || _disposed || data.IsEmpty)
+        if (ct.IsCancellationRequested)
+            return ValueTask.FromCanceled(ct);
+
+        if (data.IsEmpty || _disposed || _masterFd < 0)
             return ValueTask.CompletedTask;
-        
+
+        if (!TryAcquireMasterFd(out var fd))
+            return ValueTask.CompletedTask;
+
+        var offset = 0;
+        bool stop;
         try
         {
-            var buffer = data.ToArray();
-            nint remaining = buffer.Length;
-            nint offset = 0;
-            
-            while (remaining > 0)
+            stop = TryWriteAvailable(fd, data.Span, ref offset, ct);
+        }
+        finally
+        {
+            ReleaseMasterFd();
+        }
+
+        if (ct.IsCancellationRequested && offset < data.Length)
+            return ValueTask.FromCanceled(ct);
+
+        if (stop || offset >= data.Length || _disposed)
+            return ValueTask.CompletedTask;
+
+        return new ValueTask(WriteSlowAsync(data, offset, ct));
+    }
+
+    private bool TryWriteAvailable(int fd, ReadOnlySpan<byte> data, ref int offset, CancellationToken ct)
+    {
+        while (offset < data.Length && !_disposed && !ct.IsCancellationRequested)
+        {
+            var pollResult = _ioInterop.PollWrite(fd, 0, out var revents, out var pollErr);
+            if (pollResult < 0)
             {
-                nint written = write(_masterFd, buffer, offset, remaining);
-                if (written < 0)
+                if (pollErr == 4) // EINTR
+                    continue;
+                return true;
+            }
+
+            if (pollResult == 0)
+                return false;
+
+            if ((revents & POLLOUT) == 0)
+                return true;
+
+            var written = _ioInterop.Write(fd, data[offset..], out var writeErr);
+            if (written < 0)
+            {
+                if (writeErr == 4) // EINTR
+                    continue;
+                if (IsWouldBlock(writeErr))
+                    return false;
+                return true;
+            }
+
+            if (written == 0)
+                return true;
+
+            offset += (int)written;
+        }
+
+        return true;
+    }
+
+    private async Task WriteSlowAsync(ReadOnlyMemory<byte> data, int offset, CancellationToken ct)
+    {
+        CancellationTokenSource? linked = null;
+        try
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException(ct);
+
+            if (_disposed)
+                return;
+
+            linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCancellation.Token);
+
+            while (offset < data.Length && !_disposed)
+            {
+                try
                 {
-                    int errno = Marshal.GetLastPInvokeError();
-                    if (errno == 4) continue; // EINTR
-                    break;
+                    await Task.Delay(5, linked.Token).ConfigureAwait(false);
                 }
-                offset += written;
-                remaining -= written;
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(ct);
+                }
+                catch (OperationCanceledException) when (_disposed || _lifetimeCancellation.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (!TryAcquireMasterFd(out var fd))
+                    return;
+
+                bool stop;
+                try
+                {
+                    stop = TryWriteAvailable(fd, data.Span, ref offset, ct);
+                }
+                finally
+                {
+                    ReleaseMasterFd();
+                }
+
+                if (ct.IsCancellationRequested && offset < data.Length)
+                    throw new OperationCanceledException(ct);
+
+                if (stop)
+                    return;
             }
         }
-        catch
+        catch (ObjectDisposedException) when (_disposed)
         {
-            // Write error - ignore
+            // _lifetimeCancellation was already disposed during teardown.
         }
-        
-        return ValueTask.CompletedTask;
+        finally
+        {
+            linked?.Dispose();
+        }
     }
-    
+
+    private static bool IsWouldBlock(int error)
+        => error == (OperatingSystem.IsMacOS() ? 35 : 11);
+
     public void Resize(int width, int height)
     {
-        if (_masterFd < 0 || _disposed)
+        if (!TryAcquireMasterFd(out var fd))
             return;
-        
-        pty_resize(_masterFd, width, height);
+
+        try
+        {
+            _ioInterop.Resize(fd, width, height);
+        }
+        finally
+        {
+            ReleaseMasterFd();
+        }
+    }
+
+    private bool TryAcquireMasterFd(out int fd)
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed || _masterFd < 0)
+            {
+                fd = -1;
+                return false;
+            }
+
+            fd = _masterFd;
+            _activeFdUsers++;
+            return true;
+        }
+    }
+
+    private void ReleaseMasterFd()
+    {
+        lock (_lifecycleLock)
+        {
+            _activeFdUsers--;
+            if (_activeFdUsers == 0 && _disposed)
+                Monitor.PulseAll(_lifecycleLock);
+        }
     }
     
     public void Kill(int signal = 15)
@@ -422,6 +564,12 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
             if (pollerUsed)
                 UnixPtyPoller.Shared.UnregisterHandle(this);
 
+            lock (_lifecycleLock)
+            {
+                while (_activeFdUsers > 0)
+                    Monitor.Wait(_lifecycleLock);
+            }
+
             if (handles.MasterFd >= 0 || handles.ChildPid > 0)
                 _startupInterop.Abort(handles);
 
@@ -437,11 +585,9 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_wait", SetLastError = true)]
     private static partial int pty_wait(int pid, int timeoutMs, out int status);
-    
-    [LibraryImport("hex1binterop", EntryPoint = "hex1b_resize", SetLastError = true)]
-    private static partial int pty_resize(int masterFd, int width, int height);
-    
+
     private const short POLLIN = 0x0001;
+    private const short POLLOUT = 0x0004;
     private const short POLLERR = 0x0008;
     private const short POLLHUP = 0x0010;
 
@@ -458,21 +604,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
 
     [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
     private static partial nint read(int fd, byte[] buf, nuint count);
-    
-    private static nint write(int fd, byte[] buf, nint offset, nint count)
-    {
-        unsafe
-        {
-            fixed (byte* ptr = buf)
-            {
-                return writePtr(fd, ptr + offset, (nuint)count);
-            }
-        }
-    }
-    
-    [LibraryImport("libc", EntryPoint = "write", SetLastError = true)]
-    private static unsafe partial nint writePtr(int fd, byte* buf, nuint count);
-    
+
     [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
     private static partial int KillProcess(int pid, int sig);
 }
