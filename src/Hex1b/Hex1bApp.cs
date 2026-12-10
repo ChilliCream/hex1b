@@ -666,29 +666,25 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
                     // latency. The event loop already provides natural batching (all queued
                     // events drain in one turn), so on browser we drain synchronously without
                     // an artificial delay.
-                    if (_enableInputCoalescing && !OperatingSystem.IsBrowser())
+                    if (_enableInputCoalescing && !_stopRequested && !cancellationToken.IsCancellationRequested)
                     {
-                        var outputBacklog = _adapter.OutputQueueDepth;
-                        var coalescingDelayMs = Math.Min(
-                            _inputCoalescingInitialDelayMs + (outputBacklog * 10),
-                            _inputCoalescingMaxDelayMs);
-                        await Task.Delay(coalescingDelayMs, cancellationToken);
-
-                        while (_adapter.InputEvents.TryRead(out var delayedInput))
+                        if (!OperatingSystem.IsBrowser())
                         {
-                            await ProcessInputEventAsync(delayedInput, cancellationToken);
-                            if (_stopRequested || cancellationToken.IsCancellationRequested)
-                                break;
+                            var coalescingDelayMs = ComputeInputCoalescingDelayMs(
+                                _inputCoalescingInitialDelayMs,
+                                _inputCoalescingMaxDelayMs,
+                                _adapter.OutputQueueDepth);
+                            if (coalescingDelayMs > 0)
+                            {
+                                await Task.Delay(coalescingDelayMs, cancellationToken);
+                            }
                         }
-                    }
-                    else if (_enableInputCoalescing)
-                    {
-                        // Browser path: drain all already-queued events without delay.
-                        while (_adapter.InputEvents.TryRead(out var delayedInput))
+
+                        while (!_stopRequested &&
+                               !cancellationToken.IsCancellationRequested &&
+                               _adapter.InputEvents.TryRead(out var delayedInput))
                         {
                             await ProcessInputEventAsync(delayedInput, cancellationToken);
-                            if (_stopRequested || cancellationToken.IsCancellationRequested)
-                                break;
                         }
                     }
                 }
@@ -755,6 +751,14 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
                 wa.SetRepaintRequestHandler(null);
             }
         }
+    }
+
+    internal static int ComputeInputCoalescingDelayMs(int initialDelayMs, int maxDelayMs, int outputBacklog)
+    {
+        var clampedBacklog = Math.Max(0, outputBacklog);
+        var clampedMax = Math.Max(0, maxDelayMs);
+        var delay = (long)initialDelayMs + ((long)clampedBacklog * 10L);
+        return (int)Math.Clamp(delay, 0L, clampedMax);
     }
 
     /// <summary>

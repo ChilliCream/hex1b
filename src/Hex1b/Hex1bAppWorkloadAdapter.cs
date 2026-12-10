@@ -428,7 +428,7 @@ public sealed class Hex1bAppWorkloadAdapter : IHex1bAppTerminalWorkloadAdapter, 
     /// Gets the number of output items waiting to be consumed by the terminal.
     /// Can be used to detect back pressure and adjust input processing accordingly.
     /// </summary>
-    public int OutputQueueDepth => _outputQueueDepth;
+    public int OutputQueueDepth => Math.Max(0, Volatile.Read(ref _outputQueueDepth));
 
     /// <summary>
     /// Enter TUI mode. Writes standard ANSI sequences for alternate screen, hide cursor, enable mouse.
