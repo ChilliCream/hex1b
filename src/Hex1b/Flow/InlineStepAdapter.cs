@@ -97,7 +97,7 @@ internal sealed partial class InlineStepAdapter : IHex1bAppTerminalWorkloadAdapt
     public int Width => _width;
     public int Height => _height;
     public TerminalCapabilities Capabilities => _capabilities;
-    public int OutputQueueDepth => _outputQueueDepth;
+    public int OutputQueueDepth => Math.Max(0, Volatile.Read(ref _outputQueueDepth));
 
     /// <summary>
     /// Enter TUI mode for inline step — hides cursor and enables mouse if supported.
