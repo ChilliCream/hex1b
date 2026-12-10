@@ -1053,6 +1053,10 @@ public class SurfaceRenderContext : Hex1bRenderContext
                     childContext.SetCursorPosition(child.Bounds.X, child.Bounds.Y);
                     var imageCountBefore = _kgpRegistry?.Images.Count ?? 0;
                     RenderChildTimed(child, childContext);
+                    if (childContext.HardwareCursor is { } childCursor)
+                    {
+                        SetHardwareCursor(childCursor);
+                    }
 
                     if (!child.FillBackground.IsDefault)
                     {
@@ -1235,6 +1239,10 @@ public class SurfaceRenderContext : Hex1bRenderContext
             // Render to the child surface (child uses its normal absolute coordinates,
             // context translates them via the offset)
             RenderChildTimed(child, childContext);
+            if (childContext.HardwareCursor is { } childCursor)
+            {
+                SetHardwareCursor(childCursor);
+            }
 
             // Post-process: fill transparent backgrounds with the node's fill color.
             // This prevents background bleed-through in layered compositing by ensuring

@@ -62,6 +62,29 @@ public class Hex1bRenderContext
     /// </summary>
     public Hex1bColor AmbientBackground { get; set; } = Hex1bColor.Default;
 
+    /// <summary>
+    /// Gets the hardware cursor request captured during this render frame, if any.
+    /// </summary>
+    public HardwareCursorRequest? HardwareCursor { get; private set; }
+
+    /// <summary>
+    /// Sets or clears the hardware terminal cursor request for the current frame.
+    /// </summary>
+    /// <param name="cursor">
+    /// The hardware cursor request, or <see langword="null"/> to clear it.
+    /// </param>
+    public void SetHardwareCursor(HardwareCursorRequest? cursor) => HardwareCursor = cursor;
+
+    /// <summary>
+    /// Sets the hardware terminal cursor request for the current frame.
+    /// </summary>
+    /// <param name="x">0-based screen column.</param>
+    /// <param name="y">0-based screen row.</param>
+    /// <param name="visible">Whether the hardware cursor should be shown.</param>
+    /// <param name="shape">Desired cursor shape.</param>
+    public void SetHardwareCursor(int x, int y, bool visible = true, CursorShape shape = CursorShape.Default)
+        => HardwareCursor = new HardwareCursorRequest(x, y, visible, shape);
+
     public virtual void EnterAlternateScreen() => _adapter?.EnterTuiMode();
     public virtual void ExitAlternateScreen() => _adapter?.ExitTuiMode();
     public virtual void Write(string text) => _adapter?.Write(text);

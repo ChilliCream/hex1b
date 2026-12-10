@@ -75,6 +75,19 @@ public class SurfaceLayerContext
     /// </remarks>
     public TerminalCapabilities Capabilities { get; }
 
+    internal HardwareCursorRequest? RequestedHardwareCursor { get; private set; }
+
+    /// <summary>
+    /// Requests the hardware terminal cursor to be placed at the specified
+    /// surface-relative coordinates for the current frame.
+    /// </summary>
+    /// <param name="x">0-based column relative to this surface.</param>
+    /// <param name="y">0-based row relative to this surface.</param>
+    /// <param name="shape">Desired cursor shape.</param>
+    /// <param name="visible">Whether the hardware cursor should be shown.</param>
+    public void SetHardwareCursor(int x, int y, CursorShape shape = CursorShape.Default, bool visible = true)
+        => RequestedHardwareCursor = new HardwareCursorRequest(x, y, visible, shape);
+
     /// <summary>
     /// Creates a new SurfaceLayerContext.
     /// </summary>

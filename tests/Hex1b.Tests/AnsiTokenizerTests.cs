@@ -545,6 +545,31 @@ public class AnsiTokenizerTests
         Assert.AreSame(CursorShapeToken.SteadyBar, token);
     }
 
+    [TestMethod]
+    [DataRow("\x1b[ q", 0)]
+    [DataRow("\x1b[0 q", 0)]
+    [DataRow("\x1b[1 q", 1)]
+    [DataRow("\x1b[2 q", 2)]
+    [DataRow("\x1b[3 q", 3)]
+    [DataRow("\x1b[4 q", 4)]
+    [DataRow("\x1b[5 q", 5)]
+    [DataRow("\x1b[6 q", 6)]
+    public void Tokenize_DecscusrWithSpace_ReturnsCursorShapeToken(string input, int expectedShape)
+    {
+        var result = AnsiTokenizer.Tokenize(input);
+
+        var token = TestSeq.IsType<CursorShapeToken>(TestSeq.Single(result));
+        Assert.AreEqual(expectedShape, token.Shape);
+    }
+
+    [TestMethod]
+    public void Tokenize_PrivateModeCursorShape_ReturnsUnrecognizedToken()
+    {
+        var result = AnsiTokenizer.Tokenize("\x1b[?6 q");
+
+        TestSeq.IsType<UnrecognizedSequenceToken>(TestSeq.Single(result));
+    }
+
     #endregion
 
     #region Scroll Region Tests

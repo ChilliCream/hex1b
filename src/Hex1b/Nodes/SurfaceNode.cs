@@ -115,6 +115,16 @@ public sealed class SurfaceNode : Hex1bNode
 
         // Build the layers
         var layers = LayerBuilder(layerContext).ToList();
+        if (layerContext.RequestedHardwareCursor is { } localCursor)
+        {
+            var screenX = Bounds.X + localCursor.X;
+            var screenY = Bounds.Y + localCursor.Y;
+            var inBounds = localCursor.X >= 0 && localCursor.X < width &&
+                           localCursor.Y >= 0 && localCursor.Y < height;
+            var unclipped = context.CurrentLayoutProvider?.ShouldRenderAt(screenX, screenY) ?? true;
+            var effectiveVisible = localCursor.Visible && inBounds && unclipped;
+            context.SetHardwareCursor(new HardwareCursorRequest(screenX, screenY, effectiveVisible, localCursor.Shape));
+        }
         if (layers.Count == 0)
             return;
 
