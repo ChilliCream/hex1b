@@ -251,7 +251,10 @@ public sealed class Hex1bTerminalChildProcess : IHex1bTerminalWorkloadAdapter
                     throw new OperationCanceledException(error.Message, error, ct);
             }
             else
+            {
                 _startedTcs.TrySetException(error);
+                _ = _startedTcs.Task.Exception;
+            }
             throw;
         }
         finally
@@ -441,6 +444,7 @@ public sealed class Hex1bTerminalChildProcess : IHex1bTerminalWorkloadAdapter
                 if (!_startInitiated)
                 {
                     _startedTcs.TrySetException(new ObjectDisposedException(nameof(Hex1bTerminalChildProcess)));
+                    _ = _startedTcs.Task.Exception;
                     _startupFinished.TrySetResult();
                 }
                 // Run cancellation callbacks outside the lifecycle lock.
