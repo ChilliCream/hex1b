@@ -63,6 +63,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly bool _drainOutputToEof;
     private readonly IReadOnlyList<IHex1bTerminalWorkloadFilter> _workloadFilters;
     private readonly IReadOnlyList<IHex1bTerminalPresentationFilter> _presentationFilters;
+    private readonly IReadOnlyList<AsciinemaRecorder> _ownedRecorders;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly DateTimeOffset _sessionStart;
     private readonly TrackedObjectStore _trackedObjects = new();
@@ -375,6 +376,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         _drainOutputToEof = options.DrainOutputToEof;
         _workloadFilters = options.WorkloadFilters?.ToList() ?? [];
         _presentationFilters = options.PresentationFilters?.ToList() ?? [];
+        _ownedRecorders = options.OwnedRecorders.ToArray();
         _timeProvider = options.TimeProvider ?? TimeProvider.System;
         _sessionStart = _timeProvider.GetUtcNow();
         _metrics = options.Metrics ?? Diagnostics.Hex1bMetrics.Default;
@@ -7098,6 +7100,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
         _workload.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
+        DisposeOwnedRecorders();
+
         _escapeFlushTimer?.Dispose();
         _kgpAnimationTimer?.Dispose();
 
@@ -7146,10 +7150,58 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
         await _workload.DisposeAsync();
 
+        await DisposeOwnedRecordersAsync();
+
         _escapeFlushTimer?.Dispose();
         _kgpAnimationTimer?.Dispose();
 
         _disposeCts.Dispose();
+    }
+
+    private void DisposeOwnedRecorders()
+    {
+        if (_ownedRecorders.Count == 0)
+            return;
+
+        if (_outputProcessingTask is { } outputPump && !outputPump.IsCompleted)
+        {
+            try
+            {
+                outputPump.Wait(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Ignore cancellation, faults, or timeouts so owned recorders still flush and close.
+            }
+        }
+
+        foreach (var recorder in _ownedRecorders)
+        {
+            recorder.Dispose();
+        }
+    }
+
+    private async ValueTask DisposeOwnedRecordersAsync()
+    {
+        if (_ownedRecorders.Count == 0)
+            return;
+
+        if (_outputProcessingTask is { } outputPump && !outputPump.IsCompleted)
+        {
+            try
+            {
+                await outputPump.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Ignore cancellation, faults, or timeouts so owned recorders still flush and close.
+            }
+        }
+
+        foreach (var recorder in _ownedRecorders)
+        {
+            await recorder.DisposeAsync();
+        }
     }
 
     private bool TryBeginDisposalAndResetScreenOwnedState(out bool exitAlternateScreen)
