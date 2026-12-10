@@ -19,6 +19,7 @@ internal sealed partial class UnixPtyPoller
     private readonly object _gate = new();
     private readonly List<PendingRead> _reads = [];
     private readonly HashSet<UnixPtyHandle> _exitWatchers = [];
+    private readonly List<int> _orphanPids = [];
     private readonly int _wakeReadFd;
     private readonly int _wakeWriteFd;
     private readonly Thread _thread;
@@ -81,6 +82,25 @@ internal sealed partial class UnixPtyPoller
         lock (_gate)
         {
             added = !owner.IsDisposedForPoller && _exitWatchers.Add(owner);
+        }
+
+        if (added)
+            Wake();
+    }
+
+    public void RegisterOrphanPid(int pid)
+    {
+        bool added = false;
+        if (pid > 0)
+        {
+            lock (_gate)
+            {
+                if (!_orphanPids.Contains(pid))
+                {
+                    _orphanPids.Add(pid);
+                    added = true;
+                }
+            }
         }
 
         if (added)
@@ -177,6 +197,7 @@ internal sealed partial class UnixPtyPoller
         var pollFds = new PollFd[16];
         var readSnapshot = new PendingRead[15];
         var exitSnapshot = new UnixPtyHandle[16];
+        var orphanSnapshot = new int[16];
         var readBuffer = new byte[4096];
         var lastChildLivenessCheckTick = Environment.TickCount64;
 
@@ -184,6 +205,7 @@ internal sealed partial class UnixPtyPoller
         {
             int readCount;
             int exitCount;
+            int orphanCount;
 
             lock (_gate)
             {
@@ -199,6 +221,11 @@ internal sealed partial class UnixPtyPoller
                 if (exitSnapshot.Length < exitCount)
                     exitSnapshot = new UnixPtyHandle[Math.Max(exitCount, exitSnapshot.Length * 2)];
                 _exitWatchers.CopyTo(exitSnapshot, 0);
+
+                orphanCount = _orphanPids.Count;
+                if (orphanSnapshot.Length < orphanCount)
+                    orphanSnapshot = new int[Math.Max(orphanCount, orphanSnapshot.Length * 2)];
+                _orphanPids.CopyTo(orphanSnapshot, 0);
             }
 
             if (pollFds.Length < readCount + 1)
@@ -208,10 +235,11 @@ internal sealed partial class UnixPtyPoller
             for (var i = 0; i < readCount; i++)
                 pollFds[i + 1] = new PollFd { fd = readSnapshot[i].Fd, events = POLLIN };
 
-            var timeoutMs = (readCount, exitCount) switch
+            var timeoutMs = (readCount, exitCount, orphanCount) switch
             {
-                (0, 0) => -1,
-                (_, > 0) => 20,
+                (0, 0, 0) => -1,
+                (_, > 0, _) => 20,
+                (_, _, > 0) => 50,
                 _ => 100
             };
 
@@ -277,6 +305,19 @@ internal sealed partial class UnixPtyPoller
                 if (owner.TryPollExitNonBlocking())
                     RemoveExitWatcher(owner);
             }
+
+            for (var i = 0; i < orphanCount; i++)
+            {
+                var pid = orphanSnapshot[i];
+                var result = pty_wait(pid, 0, out _);
+                if (result == 0 || (result < 0 && Marshal.GetLastPInvokeError() != 4))
+                {
+                    lock (_gate)
+                    {
+                        _orphanPids.Remove(pid);
+                    }
+                }
+            }
         }
     }
 
@@ -336,6 +377,9 @@ internal sealed partial class UnixPtyPoller
 
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_create_wakeup_pipe", SetLastError = true)]
     private static partial int CreateWakeupPipe(out int readFd, out int writeFd);
+
+    [LibraryImport("hex1binterop", EntryPoint = "hex1b_wait", SetLastError = true)]
+    private static partial int pty_wait(int pid, int timeoutMs, out int status);
 
     [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
     private static partial int Poll(ref PollFd fds, nuint nfds, int timeoutMs);

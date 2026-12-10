@@ -1,5 +1,6 @@
-using System.Runtime.InteropServices;
+using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.InteropServices;
 
 namespace Hex1b;
 
@@ -157,6 +158,14 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
                 }
                 catch (Exception cleanupFailure)
                 {
+                    if (cleanupFailure is Win32Exception ex &&
+                        handles.ChildPid > 0 &&
+                        IsTimeoutError(ex) &&
+                        !OperatingSystem.IsWindows())
+                    {
+                        UnixPtyPoller.Shared.RegisterOrphanPid(handles.ChildPid);
+                    }
+
                     throw new AggregateException("Unix PTY startup failed and child cleanup also failed.", failure, cleanupFailure);
                 }
                 if (failure is TimeoutException)
@@ -571,15 +580,27 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
             }
 
             if (handles.MasterFd >= 0 || handles.ChildPid > 0)
-                _startupInterop.Abort(handles);
-
-            _exitTcs.TrySetResult(-1);
+            {
+                try
+                {
+                    _startupInterop.Abort(handles);
+                }
+                catch (Win32Exception ex) when (handles.ChildPid > 0 && IsTimeoutError(ex))
+                {
+                    if (!OperatingSystem.IsWindows())
+                        UnixPtyPoller.Shared.RegisterOrphanPid(handles.ChildPid);
+                }
+            }
         }
         finally
         {
+            _exitTcs.TrySetResult(-1);
             _lifetimeCancellation.Dispose();
         }
     }
+
+    private static bool IsTimeoutError(Win32Exception ex)
+        => ex.NativeErrorCode == (OperatingSystem.IsMacOS() ? 60 : 110);
 
     // === P/Invoke declarations ===
     
