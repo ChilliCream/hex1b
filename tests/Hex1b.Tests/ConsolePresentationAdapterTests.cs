@@ -274,6 +274,51 @@ public class ConsolePresentationAdapterTests
     }
 
     [TestMethod]
+    public async Task EnterRawModeAsync_WhenOsc11RespondsWithBlack_SetsProbedDefaultBackgroundFlag()
+    {
+        using var driver = new FakeConsoleDriver("\x1b]11;rgb:0000/0000/0000\x1b\\");
+        await using var adapter = new ConsolePresentationAdapter(
+            driver,
+            kgpProbeTimeout: TimeSpan.FromMilliseconds(25));
+
+        Assert.IsFalse(adapter.Capabilities.HasProbedDefaultBackground);
+
+        await adapter.EnterRawModeAsync(TestContext.Current.CancellationToken);
+
+        Assert.AreEqual(0x000000, adapter.Capabilities.DefaultBackground);
+        Assert.IsTrue(adapter.Capabilities.HasProbedDefaultBackground);
+        StringAssert.Contains(driver.WrittenText, "\x1b]11;?\x1b\\");
+    }
+
+    [TestMethod]
+    public async Task EnterRawModeAsync_WhenOsc11RespondsWithColor_SetsDefaultBackgroundAndProbedFlag()
+    {
+        using var driver = new FakeConsoleDriver("\x1b]11;rgb:1212/3434/5656\x1b\\");
+        await using var adapter = new ConsolePresentationAdapter(
+            driver,
+            kgpProbeTimeout: TimeSpan.FromMilliseconds(25));
+
+        await adapter.EnterRawModeAsync(TestContext.Current.CancellationToken);
+
+        Assert.AreEqual(0x123456, adapter.Capabilities.DefaultBackground);
+        Assert.IsTrue(adapter.Capabilities.HasProbedDefaultBackground);
+    }
+
+    [TestMethod]
+    public async Task EnterRawModeAsync_WhenOsc11ProbeTimesOut_LeavesDefaultBackgroundUnprobed()
+    {
+        using var driver = new FakeConsoleDriver();
+        await using var adapter = new ConsolePresentationAdapter(
+            driver,
+            kgpProbeTimeout: TimeSpan.FromMilliseconds(25));
+
+        await adapter.EnterRawModeAsync(TestContext.Current.CancellationToken);
+
+        Assert.AreEqual(0x000000, adapter.Capabilities.DefaultBackground);
+        Assert.IsFalse(adapter.Capabilities.HasProbedDefaultBackground);
+    }
+
+    [TestMethod]
     [DataRow("ENOTSUP: unsupported format")]
     [DataRow("EINVAL: invalid query")]
     [DataRow("")]

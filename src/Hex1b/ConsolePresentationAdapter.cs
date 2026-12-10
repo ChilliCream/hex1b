@@ -509,7 +509,11 @@ public sealed class ConsolePresentationAdapter :
                 if (!_backgroundProbeCompleted &&
                     TryConsumeBackgroundProbeResponse(bufferedInput, out var bgRgb))
                 {
-                    _capabilities = _capabilities with { DefaultBackground = bgRgb };
+                    _capabilities = _capabilities with
+                    {
+                        DefaultBackground = bgRgb,
+                        HasProbedDefaultBackground = true
+                    };
                     _backgroundProbeCompleted = true;
                 }
 

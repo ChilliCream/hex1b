@@ -183,6 +183,12 @@ public record TerminalCapabilities
     /// Used when responding to OSC 11 color queries.
     /// </summary>
     public int DefaultBackground { get; init; } = 0x000000;
+
+    /// <summary>
+    /// Whether <see cref="DefaultBackground"/> was affirmatively reported by the terminal
+    /// (for example via an OSC 11 background probe response) rather than left at the default value.
+    /// </summary>
+    public bool HasProbedDefaultBackground { get; init; }
     
     /// <summary>
     /// Presentation supports styled underlines (SGR 4:x — curly, dotted, dashed).
