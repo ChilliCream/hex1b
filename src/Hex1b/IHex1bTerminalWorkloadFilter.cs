@@ -75,6 +75,15 @@ public interface IHex1bTerminalWorkloadFilter
     ValueTask OnInputAsync(IReadOnlyList<AnsiToken> tokens, TimeSpan elapsed, CancellationToken ct = default);
 
     /// <summary>
+    /// Called when a bracketed paste starts, immediately before the paste event is dispatched to the workload.
+    /// </summary>
+    /// <param name="paste">The paste context for the incoming paste, carrying its unique <see cref="Input.PasteContext.Id"/>.</param>
+    /// <param name="elapsed">Time elapsed since session start.</param>
+    /// <param name="ct">Cancellation token.</param>
+    ValueTask OnPasteStartAsync(Input.PasteContext paste, TimeSpan elapsed, CancellationToken ct = default)
+        => ValueTask.CompletedTask;
+
+    /// <summary>
     /// Called when the terminal is resized.
     /// </summary>
     /// <param name="width">New width in columns.</param>

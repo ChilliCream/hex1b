@@ -10,6 +10,7 @@ namespace Hex1b.Input;
 /// </summary>
 public sealed class PasteContext : IAsyncDisposable
 {
+    private static long s_nextId;
     private readonly Channel<string> _channel;
     private readonly CancellationTokenSource _cts;
     private readonly TaskCompletionSource _completedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -33,6 +34,13 @@ public sealed class PasteContext : IAsyncDisposable
         _cts = new CancellationTokenSource();
         Invalidate = invalidate ?? (() => { });
     }
+
+    /// <summary>
+    /// Unique, monotonically increasing identifier for this paste instance.
+    /// Shared between workload filters (<see cref="IHex1bTerminalWorkloadFilter.OnPasteStartAsync"/>)
+    /// and paste event handlers (<see cref="Events.PasteEventArgs.Paste"/>).
+    /// </summary>
+    public long Id { get; } = Interlocked.Increment(ref s_nextId);
 
     /// <summary>
     /// Request a UI re-render. Safe to call from any thread.

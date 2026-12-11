@@ -1031,9 +1031,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             // Check for bracketed paste start/end markers
             if (token is SpecialKeyToken { KeyCode: 200 })
             {
-                // Paste start marker — create PasteContext and emit event
+                // Paste start marker — create PasteContext, notify workload filters, and emit event
                 _inBracketedPaste = true;
                 _activePasteContext = new PasteContext();
+                await NotifyWorkloadFiltersPasteStartAsync(_activePasteContext, ct);
                 var pasteEvent = new Hex1bPasteEvent(_activePasteContext);
                 await workload.WriteInputEventAsync(pasteEvent, ct);
                 _metrics.TerminalInputEvents.Add(1, new KeyValuePair<string, object?>("type", "paste"));
@@ -7285,6 +7286,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             await filter.OnInputAsync(tokens, elapsed, ct);
+        }
+    }
+
+    private async ValueTask NotifyWorkloadFiltersPasteStartAsync(PasteContext paste, CancellationToken ct = default)
+    {
+        if (_workloadFilters.Count == 0) return;
+        var elapsed = GetElapsed();
+        foreach (var filter in _workloadFilters)
+        {
+            ct.ThrowIfCancellationRequested();
+            await filter.OnPasteStartAsync(paste, elapsed, ct);
         }
     }
 
