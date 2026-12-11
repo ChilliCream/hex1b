@@ -399,9 +399,25 @@ public static class AnsiTokenizer
                     var decscaMode = string.IsNullOrEmpty(decscaParam) ? 0 : int.TryParse(decscaParam, out var dp) ? dp : 0;
                     tokens.Add(new DecscaToken(decscaMode));
                 }
-                else if (isPrivateMode || parameters.Contains(' '))
+                else if (isPrivateMode)
+                {
+                    tokens.Add(new UnrecognizedSequenceToken(text[start..(end + 1)]));
+                }
+                else if (parameters.EndsWith(' '))
                 {
                     // DECSCUSR — ESC [ n SP q format
+                    var shapeParams = parameters[..^1];
+                    if (shapeParams.Contains(' '))
+                    {
+                        tokens.Add(new UnrecognizedSequenceToken(text[start..(end + 1)]));
+                    }
+                    else
+                    {
+                        ParseCursorShape(shapeParams, tokens, text, start, end);
+                    }
+                }
+                else if (parameters.Contains(' '))
+                {
                     tokens.Add(new UnrecognizedSequenceToken(text[start..(end + 1)]));
                 }
                 else

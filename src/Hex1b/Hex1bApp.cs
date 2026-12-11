@@ -82,6 +82,9 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
     private CursorShape _lastRenderedCursorShape = CursorShape.Default;
     private bool _lastRenderedCursorVisible = false;
     private Hex1bNode? _lastRenderedCursorNode;
+    private bool _lastRenderedCursorFromCustom;
+    private HardwareCursorRequest? _appHardwareCursor;
+    private HardwareCursorRequest? _renderedHardwareCursor;
 
     // DEC private mode 2026 (Synchronized Update Mode) sequences. Tells supporting
     // terminals (Windows Terminal, iTerm2, kitty, etc.) to buffer output until the
@@ -350,6 +353,29 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
         Invalidate();
         _stopSignal.TrySetResult();
     }
+
+    /// <summary>
+    /// Sets or clears an app-level hardware terminal cursor request.
+    /// </summary>
+    /// <param name="cursor">
+    /// The hardware cursor request, or <see langword="null"/> to clear it.
+    /// </param>
+    public void SetHardwareCursor(HardwareCursorRequest? cursor) => _appHardwareCursor = cursor;
+
+    /// <summary>
+    /// Sets an app-level hardware terminal cursor request at the specified screen coordinates.
+    /// </summary>
+    /// <param name="x">0-based screen column.</param>
+    /// <param name="y">0-based screen row.</param>
+    /// <param name="visible">Whether the hardware cursor should be shown.</param>
+    /// <param name="shape">Desired cursor shape.</param>
+    public void SetHardwareCursor(int x, int y, bool visible = true, CursorShape shape = CursorShape.Default)
+        => _appHardwareCursor = new HardwareCursorRequest(x, y, visible, shape);
+
+    /// <summary>
+    /// Clears any app-level hardware terminal cursor request.
+    /// </summary>
+    public void ClearHardwareCursor() => _appHardwareCursor = null;
     
     /// <summary>
     /// Captures all input to the specified node.
@@ -563,6 +589,7 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
                 _lastRenderedCursorY = -1;
                 _lastRenderedCursorVisible = false;
                 _lastRenderedCursorNode = null;
+                _lastRenderedCursorFromCustom = false;
                 Invalidate();
             });
         }
@@ -1293,6 +1320,11 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
         if (_rootNode != null)
         {
             RenderTreeToSurface(_rootNode, surfaceContext);
+            _renderedHardwareCursor = surfaceContext.HardwareCursor;
+        }
+        else
+        {
+            _renderedHardwareCursor = null;
         }
 
         if (_kgpRegistry.Images.Count > 0 || _currentSurface.HasKgp)
@@ -1624,6 +1656,7 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
             _lastRenderedCursorShape = shape;
             _lastRenderedCursorVisible = true;
             _lastRenderedCursorNode = focusedNode;
+            _lastRenderedCursorFromCustom = false;
 
             if (screenX >= 0 && screenX < _context.Width &&
                 screenY >= 0 && screenY < _context.Height)
@@ -1646,6 +1679,7 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
             _context.Write("\x1b[?25l");
             _lastRenderedCursorVisible = false;
             _lastRenderedCursorNode = focusedNode;
+            _lastRenderedCursorFromCustom = false;
             // Fall through to mouse cursor handling below
         }
 
@@ -1678,6 +1712,7 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
             _lastRenderedCursorShape = shape;
             _lastRenderedCursorVisible = visible;
             _lastRenderedCursorNode = focusedNode;
+            _lastRenderedCursorFromCustom = false;
             
             if (visible && 
                 screenCursorX >= 0 && screenCursorX < _context.Width &&
@@ -1694,16 +1729,59 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
             }
             return;
         }
+
+        // Check if the rendered frame or app requested a custom hardware cursor
+        var customCursor = _renderedHardwareCursor ?? _appHardwareCursor;
+        if (customCursor is { } request)
+        {
+            var screenX = request.X;
+            var screenY = request.Y;
+            var shape = request.Shape;
+            var inBounds = screenX >= 0 && screenX < _context.Width &&
+                           screenY >= 0 && screenY < _context.Height;
+            var visible = request.Visible && inBounds;
+
+            if (screenX == _lastRenderedCursorX &&
+                screenY == _lastRenderedCursorY &&
+                shape == _lastRenderedCursorShape &&
+                visible == _lastRenderedCursorVisible &&
+                _lastRenderedCursorNode == null &&
+                _lastRenderedCursorFromCustom)
+            {
+                return;
+            }
+
+            _lastRenderedCursorX = screenX;
+            _lastRenderedCursorY = screenY;
+            _lastRenderedCursorShape = shape;
+            _lastRenderedCursorVisible = visible;
+            _lastRenderedCursorNode = null;
+            _lastRenderedCursorFromCustom = true;
+
+            if (visible)
+            {
+                _context.SetCursorPosition(screenX, screenY);
+                _context.Write("\x1b[?25h"); // Show cursor
+                WriteCursorShape(shape);
+            }
+            else
+            {
+                _context.Write("\x1b[?25l"); // Hide cursor
+            }
+            return;
+        }
         
         // Fall back to mouse cursor behavior for non-terminal nodes.
-        // If the native cursor was previously shown for a TextBox that is no longer focused,
+        // If the native cursor was previously shown for a TextBox that is no longer focused
+        // or for a custom hardware cursor request that is no longer active,
         // hide it before proceeding.
-        if (_lastRenderedCursorVisible && _lastRenderedCursorNode is TextBoxNode)
+        if (_lastRenderedCursorVisible && (_lastRenderedCursorNode is TextBoxNode || _lastRenderedCursorFromCustom))
         {
             _context.Write("\x1b[?25l");
             _lastRenderedCursorVisible = false;
             _lastRenderedCursorNode = null;
         }
+        _lastRenderedCursorFromCustom = false;
 
         if (!_mouseEnabled || _mouseX < 0 || _mouseY < 0) return;
         if (_mouseX >= _context.Width || _mouseY >= _context.Height) return;
