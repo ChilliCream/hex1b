@@ -122,22 +122,68 @@ int hex1b_poll_startup(int startup_fd, int timeout_ms,
     }
 }
 
+#define HEX1B_ABORT_REAP_TIMEOUT_MS 2000
+
 int hex1b_abort_startup(int master_fd, int child_pid, int startup_fd)
 {
     int cleanup_error = 0;
     /* Do not retry close: an interrupted close may already have released the fd. */
     if (startup_fd >= 0 && close(startup_fd) < 0) cleanup_error = errno;
-    /* macOS can wait for slave output to drain during exit. Release the master
-       before reaping so an undrained PTY cannot keep a killed child in exit. */
-    if (master_fd >= 0 && close(master_fd) < 0 && !cleanup_error) cleanup_error = errno;
+    /* macOS can wait for slave output to drain during exit. Flush and release the
+       master before reaping so an undrained PTY cannot keep a killed child in exit. */
+    if (master_fd >= 0) {
+        (void)tcflush(master_fd, TCIOFLUSH);
+        if (close(master_fd) < 0 && !cleanup_error) cleanup_error = errno;
+    }
     if (child_pid > 0) {
         int status;
         pid_t result;
         do { result = waitpid(child_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
         if (result == 0) {
+            if (child_pid > 1) (void)kill(-child_pid, SIGKILL);
             if (kill(child_pid, SIGKILL) < 0 && errno != ESRCH && !cleanup_error)
                 cleanup_error = errno;
-            do { result = waitpid(child_pid, &status, 0); } while (result < 0 && errno == EINTR);
+            struct timespec start, last_kill, now;
+            if (clock_gettime(CLOCK_MONOTONIC, &start) < 0) {
+                if (!cleanup_error) cleanup_error = errno;
+            } else {
+                last_kill = start;
+                int sleep_ms = 1;
+                for (;;) {
+                    do { result = waitpid(child_pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+                    if (result != 0) break;
+                    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+                        if (!cleanup_error) cleanup_error = errno;
+                        break;
+                    }
+                    int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+                        (now.tv_nsec - start.tv_nsec) / 1000000;
+                    if (elapsed_ms >= HEX1B_ABORT_REAP_TIMEOUT_MS) {
+                        if (!cleanup_error) cleanup_error = ETIMEDOUT;
+                        break;
+                    }
+                    int64_t since_kill_ms = (int64_t)(now.tv_sec - last_kill.tv_sec) * 1000 +
+                        (now.tv_nsec - last_kill.tv_nsec) / 1000000;
+                    if (since_kill_ms >= 100) {
+                        if (child_pid > 1) (void)kill(-child_pid, SIGKILL);
+                        (void)kill(child_pid, SIGKILL);
+                        last_kill = now;
+                    }
+                    int64_t remaining_ms = HEX1B_ABORT_REAP_TIMEOUT_MS - elapsed_ms;
+                    int delay_ms = sleep_ms < remaining_ms ? sleep_ms : (int)remaining_ms;
+                    if (delay_ms > 0) {
+                        struct timespec req = {
+                            .tv_sec = delay_ms / 1000,
+                            .tv_nsec = (delay_ms % 1000) * 1000000L
+                        };
+                        nanosleep(&req, NULL);
+                    }
+                    if (sleep_ms < 25) {
+                        sleep_ms *= 2;
+                        if (sleep_ms > 25) sleep_ms = 25;
+                    }
+                }
+            }
         }
         if (result < 0 && errno != ECHILD && !cleanup_error) cleanup_error = errno;
     }
@@ -212,14 +258,42 @@ static int spawn_start(const char* path, const char** argv, int argc,
     const int32_t ready[2] = { 1, 0 };
     int descriptors[2] = { -1, -1 };
     int master_fd = -1;
+    int slave_fd = -1;
     pid_t pid = -1;
     int lock_error = pthread_mutex_lock(&spawn_mutex);
     if (lock_error) { errno = lock_error; return -1; }
     if (startup_pipe(descriptors) < 0) goto failed;
-    pid = forkpty(&master_fd, NULL, NULL, &ws);
+    char slave_name[256];
+    master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master_fd < 0) goto failed;
+    master_fd = above_stdio(master_fd);
+    if (master_fd < 0 || fcntl(master_fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        grantpt(master_fd) < 0 || unlockpt(master_fd) < 0)
+        goto failed;
+    errno = 0;
+    int pts_res = ptsname_r(master_fd, slave_name, sizeof(slave_name));
+    if (pts_res != 0) {
+        if (errno == 0) errno = pts_res > 0 ? pts_res : EINVAL;
+        goto failed;
+    }
+    slave_fd = open(slave_name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (slave_fd < 0) goto failed;
+    slave_fd = above_stdio(slave_fd);
+    if (slave_fd < 0 || fcntl(slave_fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        ioctl(slave_fd, TIOCSWINSZ, &ws) < 0)
+        goto failed;
+    pid = fork();
     if (pid < 0) goto failed;
     if (pid == 0) {
         close(descriptors[0]);
+        close(master_fd);
+        if (setsid() < 0) _exit(127);
+        if (ioctl(slave_fd, TIOCSCTTY, 0) < 0) _exit(127);
+        if (dup2(slave_fd, STDIN_FILENO) < 0 ||
+            dup2(slave_fd, STDOUT_FILENO) < 0 ||
+            dup2(slave_fd, STDERR_FILENO) < 0)
+            _exit(127);
+        if (slave_fd > STDERR_FILENO) close(slave_fd);
         for (int sig = 1; sig < NSIG; ++sig) {
             if (sig != SIGKILL && sig != SIGSTOP)
                 sigaction(sig, &sa_default, NULL);
@@ -235,8 +309,10 @@ static int spawn_start(const char* path, const char** argv, int argc,
         write_record(descriptors[1], failure);
         _exit(127);
     }
-    master_fd = above_stdio(master_fd);
-    if (master_fd < 0 || fcntl(master_fd, F_SETFD, FD_CLOEXEC) < 0) goto failed;
+    if (slave_fd >= 0) {
+        close(slave_fd);
+        slave_fd = -1;
+    }
     {
         int result = close(descriptors[1]);
         descriptors[1] = -1;
@@ -251,6 +327,7 @@ static int spawn_start(const char* path, const char** argv, int argc,
 failed:
     {
         int saved_error = errno;
+        if (slave_fd >= 0) close(slave_fd);
         if (descriptors[1] >= 0) close(descriptors[1]);
         pthread_mutex_unlock(&spawn_mutex);
         hex1b_abort_startup(master_fd, pid, descriptors[0]);

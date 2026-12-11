@@ -34,8 +34,7 @@ static int test_pipe(int* fds);
 static int test_pipe2(int* fds, int flags);
 #endif
 static int test_fcntl(int fd, int command, ...);
-static pid_t test_forkpty(int* fd, char* name, const struct termios* attributes,
-    const struct winsize* size);
+static pid_t test_fork(void);
 static int test_chdir(const char* path);
 static ssize_t test_read(int fd, void* buffer, size_t count);
 static ssize_t test_write(int fd, const void* buffer, size_t count);
@@ -49,7 +48,7 @@ static int test_kill(pid_t pid, int sig);
 #define pipe test_pipe
 #define pipe2 test_pipe2
 #define fcntl test_fcntl
-#define forkpty test_forkpty
+#define fork test_fork
 #define chdir test_chdir
 #define read test_read
 #define write test_write
@@ -62,7 +61,7 @@ static int test_kill(pid_t pid, int sig);
 #undef pipe
 #undef pipe2
 #undef fcntl
-#undef forkpty
+#undef fork
 #undef chdir
 #undef read
 #undef write
@@ -94,11 +93,10 @@ static int test_fcntl(int fd, int command, ...)
     if (fail_fcntl && --fail_fcntl == 0) { errno = EIO; return -1; }
     return fcntl(fd, command, argument);
 }
-static pid_t test_forkpty(int* fd, char* name, const struct termios* attributes,
-    const struct winsize* size)
+static pid_t test_fork(void)
 {
     if (fail_fork) { errno = EAGAIN; return -1; }
-    pid_t pid = forkpty(fd, name, (struct termios*)attributes, (struct winsize*)size);
+    pid_t pid = fork();
     if (pid == 0 && early_exit) _exit(1);
     return pid;
 }
