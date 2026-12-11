@@ -124,6 +124,19 @@ public class Hex1bAppOptions
     /// </para>
     /// </remarks>
     public bool UseSoftWrapEmission { get; set; }
+
+    /// <summary>
+    /// When true, full-repaint frames emit every cell (including default-colour spaces)
+    /// and incremental diff frames emit the entire row whenever any cell on that row changes.
+    /// </summary>
+    /// <remarks>
+    /// By default, Hex1b skips unchanged default-colour space cells and uses cursor positioning
+    /// (CUP) to jump over them. If a real terminal or multiplexer has drifted from Hex1b's screen
+    /// model, an old glyph sitting in a modelled space cell can survive until a full clear.
+    /// Enabling this option ensures every cell on a full repaint or changed row is explicitly
+    /// written, while unchanged rows continue to emit nothing. Default is false.
+    /// </remarks>
+    public bool EmitFullDirtyRows { get; set; }
     
     /// <summary>
     /// Initial delay in milliseconds for input coalescing. After processing an input,

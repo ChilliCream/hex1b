@@ -1,5 +1,6 @@
 using System.Text;
 using Hex1b.Input;
+using Hex1b.Surfaces;
 using Hex1b.Widgets;
 
 namespace Hex1b.Tests;
@@ -66,6 +67,230 @@ public class Hex1bAppFullRepaintTests
     {
         await RunKgpScenarioAsync(
             trigger: workload => Assert.IsTrue(workload.TryWriteInputEvent(new Hex1bResizeEvent(20, 6))));
+    }
+
+    [TestMethod]
+    public async Task EmitFullDirtyRows_RowChanges_WritesAllCellsOnDirtyRowAndLeavesUnchangedRowsUntouched()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        await workload.ResizeAsync(Width, Height);
+
+        var row0Text = "  medium  ";
+        using var app = new Hex1bApp(
+            ctx => Task.FromResult<Hex1bWidget>(
+                ctx.VStack(v => [
+                    v.Text(row0Text),
+                    v.Text("unchanged"),
+                ])),
+            new Hex1bAppOptions
+            {
+                WorkloadAdapter = workload,
+                EnableInputCoalescing = false,
+                FrameRateLimitMs = 1,
+                EmitFullDirtyRows = true,
+            });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var captured = new StringBuilder();
+        var outputPump = PumpOutputAsync(workload, captured, cts.Token);
+        var runTask = app.RunAsync(cts.Token);
+
+        int frame2Offset;
+        try
+        {
+            await WaitForAsync(captured, "unchanged", cts.Token);
+            await Task.Delay(50, cts.Token);
+
+            frame2Offset = Length(captured);
+            row0Text = "   low    ";
+            app.Invalidate();
+
+            await WaitForSubstringAfterAsync(captured, frame2Offset, "   low    ", cts.Token);
+            await Task.Delay(100, cts.Token);
+        }
+        finally
+        {
+            app.RequestStop();
+            await runTask;
+            cts.Cancel();
+            await outputPump;
+        }
+
+        string raw;
+        lock (captured)
+        {
+            raw = captured.ToString();
+        }
+
+        var frame2Raw = raw[frame2Offset..];
+
+        // Seed every cell with '#' to represent stale glyphs left by terminal drift.
+        // Replaying frame 2 without ED 2 proves every cell on the dirty row (including
+        // unchanged leading/trailing spaces) was explicitly written, while unchanged rows
+        // emitted zero cells.
+        var grid = CreateSeededGrid('#');
+        ReplayInto(frame2Raw, grid, applyEd2: false);
+
+        var expectedRow0 = "   low    ".PadRight(Width);
+        for (var x = 0; x < Width; x++)
+        {
+            Assert.AreEqual(expectedRow0[x], grid[0, x], $"Dirty row cell ({x}, 0) should be explicitly rewritten.");
+        }
+
+        for (var y = 1; y < Height; y++)
+        {
+            for (var x = 0; x < Width; x++)
+            {
+                Assert.AreEqual('#', grid[y, x], $"Unchanged row cell ({x}, {y}) should not be emitted.");
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task EmitFullDirtyRows_FirstFrameAndRequestFullRepaint_ExplicitlyWritesBlankCells()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        await workload.ResizeAsync(Width, Height);
+
+        using var app = new Hex1bApp(
+            ctx => Task.FromResult<Hex1bWidget>(ctx.Text("hi")),
+            new Hex1bAppOptions
+            {
+                WorkloadAdapter = workload,
+                EnableInputCoalescing = false,
+                FrameRateLimitMs = 1,
+                EmitFullDirtyRows = true,
+            });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var captured = new StringBuilder();
+        var outputPump = PumpOutputAsync(workload, captured, cts.Token);
+        var runTask = app.RunAsync(cts.Token);
+
+        int repaintOffset;
+        try
+        {
+            await WaitForAsync(captured, "hi", cts.Token);
+            await Task.Delay(50, cts.Token);
+
+            repaintOffset = Length(captured);
+            workload.RequestFullRepaint();
+
+            await WaitForSubstringAfterAsync(captured, repaintOffset, "hi", cts.Token);
+            await Task.Delay(100, cts.Token);
+        }
+        finally
+        {
+            app.RequestStop();
+            await runTask;
+            cts.Cancel();
+            await outputPump;
+        }
+
+        string raw;
+        lock (captured)
+        {
+            raw = captured.ToString();
+        }
+
+        AssertAllCellsExplicitlyWritten(raw[..repaintOffset], "hi");
+        AssertAllCellsExplicitlyWritten(raw[repaintOffset..], "hi");
+
+        static void AssertAllCellsExplicitlyWritten(string frameRaw, string expectedPrefix)
+        {
+            // Ignore ED 2 so a cell transitions from '\0' only if the emitter actually writes it.
+            var grid = new char[Height, Width];
+            ReplayInto(frameRaw, grid, applyEd2: false);
+
+            var expectedRow0 = expectedPrefix.PadRight(Width);
+            for (var x = 0; x < Width; x++)
+            {
+                Assert.AreEqual(expectedRow0[x], grid[0, x], $"Cell ({x}, 0) must be explicitly written.");
+            }
+
+            for (var y = 1; y < Height; y++)
+            {
+                for (var x = 0; x < Width; x++)
+                {
+                    Assert.AreEqual(' ', grid[y, x], $"Blank cell ({x}, {y}) must not be CUP-skipped.");
+                }
+            }
+        }
+    }
+
+    [TestMethod]
+    public void SurfaceComparer_EmitFullDirtyRows_True_EmitsWholeDirtyRowsAndFullDiff()
+    {
+        var prev = new Surface(Width, Height);
+        var curr = new Surface(Width, Height);
+
+        prev.WriteText(0, 0, "  medium  ");
+        prev.WriteText(0, 1, "unchanged");
+
+        curr.WriteText(0, 0, "   low    ");
+        curr.WriteText(0, 1, "unchanged");
+
+        var diff = new SurfaceDiff();
+        var fastPath = SurfaceComparer.CompareInto(prev, curr, diff, emitFullDirtyRows: true);
+        Assert.IsTrue(fastPath);
+        Assert.AreEqual(Width, diff.Count);
+        for (var x = 0; x < Width; x++)
+        {
+            Assert.AreEqual(x, diff.ChangedCells[x].X);
+            Assert.AreEqual(0, diff.ChangedCells[x].Y);
+        }
+
+        // Slow-path verification (complex cell disables fast path)
+        curr[3, 0] = curr[3, 0] with { UnderlineStyle = UnderlineStyle.Single };
+        var slowPath = SurfaceComparer.CompareInto(prev, curr, diff, emitFullDirtyRows: true);
+        Assert.IsFalse(slowPath);
+        Assert.AreEqual(Width, diff.Count);
+        for (var x = 0; x < Width; x++)
+        {
+            Assert.AreEqual(x, diff.ChangedCells[x].X);
+            Assert.AreEqual(0, diff.ChangedCells[x].Y);
+        }
+
+        // Same instance still produces empty diff
+        Assert.IsTrue(SurfaceComparer.CompareInto(curr, curr, diff, emitFullDirtyRows: true));
+        Assert.IsTrue(diff.IsEmpty);
+
+        // FillFullDiffInto emits every cell in row-major order
+        Assert.IsTrue(SurfaceComparer.FillFullDiffInto(prev, diff));
+        Assert.AreEqual(Width * Height, diff.Count);
+        var idx = 0;
+        for (var y = 0; y < Height; y++)
+        {
+            for (var x = 0; x < Width; x++)
+            {
+                Assert.AreEqual(x, diff.ChangedCells[idx].X);
+                Assert.AreEqual(y, diff.ChangedCells[idx].Y);
+                idx++;
+            }
+        }
+    }
+
+    [TestMethod]
+    public void SurfaceComparer_EmitFullDirtyRows_False_SkipsUnchangedDefaultSpaces()
+    {
+        var prev = new Surface(Width, Height);
+        var curr = new Surface(Width, Height);
+
+        prev.WriteText(0, 0, "  medium  ");
+        prev.WriteText(0, 1, "unchanged");
+
+        curr.WriteText(0, 0, "   low    ");
+        curr.WriteText(0, 1, "unchanged");
+
+        var diff = new SurfaceDiff();
+        var fastPath = SurfaceComparer.CompareInto(prev, curr, diff);
+
+        Assert.IsTrue(fastPath);
+        // Only columns 2..7 changed ("medium" -> " low  "); leading spaces (0,1), trailing spaces (8,9),
+        // and unwritten cells (10..Width-1) on row 0, plus all of rows 1..Height-1, are skipped.
+        CollectionAssert.AreEqual(
+            new[] { (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0) },
+            diff.ChangedCells.Select(static c => (c.X, c.Y)).ToArray());
     }
 
     /// <summary>
@@ -270,6 +495,34 @@ public class Hex1bAppFullRepaintTests
         }
     }
 
+    private static async Task WaitForSubstringAfterAsync(StringBuilder captured, int startIndex, string text, CancellationToken ct)
+    {
+        while (true)
+        {
+            lock (captured)
+            {
+                if (captured.Length > startIndex &&
+                    captured.ToString(startIndex, captured.Length - startIndex).Contains(text, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(10, ct);
+        }
+    }
+
+    private static char[,] CreateSeededGrid(char seed)
+    {
+        var grid = new char[Height, Width];
+        for (var y = 0; y < Height; y++)
+        {
+            for (var x = 0; x < Width; x++)
+                grid[y, x] = seed;
+        }
+        return grid;
+    }
+
     /// <summary>
     /// Applies the subset of ANSI the renderer emits (CUP, ED 2, printable text, CR/LF) to a
     /// character grid. Everything else is ignored. A cell that was never written nor cleared stays '\0'.
@@ -277,6 +530,12 @@ public class Hex1bAppFullRepaintTests
     private static char[,] Replay(string raw)
     {
         var grid = new char[Height, Width];
+        ReplayInto(raw, grid, applyEd2: true);
+        return grid;
+    }
+
+    private static void ReplayInto(string raw, char[,] grid, bool applyEd2)
+    {
         int row = 0, col = 0;
 
         for (var i = 0; i < raw.Length; i++)
@@ -301,7 +560,7 @@ public class Hex1bAppFullRepaintTests
                         row = parts.Length > 0 && int.TryParse(parts[0], out var r) ? r - 1 : 0;
                         col = parts.Length > 1 && int.TryParse(parts[1], out var cc) ? cc - 1 : 0;
                     }
-                    else if (final == 'J' && parameters == "2")
+                    else if (final == 'J' && parameters == "2" && applyEd2)
                     {
                         for (var y = 0; y < Height; y++)
                         {
@@ -341,7 +600,5 @@ public class Hex1bAppFullRepaintTests
                 grid[row, col++] = c;
             }
         }
-
-        return grid;
     }
 }

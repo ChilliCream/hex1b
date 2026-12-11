@@ -48,7 +48,7 @@ public static class SurfaceComparer
     /// full per-cell slow path. Used by the renderer to record fast/slow-path engagement
     /// metrics.
     /// </returns>
-    internal static bool CompareInto(Surface previous, Surface current, SurfaceDiff dest)
+    internal static bool CompareInto(Surface previous, Surface current, SurfaceDiff dest, bool emitFullDirtyRows = false)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(current);
@@ -78,18 +78,37 @@ public static class SurfaceComparer
         // compare instead of ~10, and the helper is small enough to inline.
         if (previous.IsFastPathEligible && current.IsFastPathEligible)
         {
-            for (var y = 0; y < height; y++)
+            if (emitFullDirtyRows)
             {
-                var rowOffset = y * width;
-                for (var x = 0; x < width; x++)
+                for (var y = 0; y < height; y++)
                 {
-                    var index = rowOffset + x;
-                    ref readonly var prevCell = ref prevCells[index];
-                    ref readonly var currCell = ref currCells[index];
-
-                    if (!CellsEqualFast(in prevCell, in currCell))
+                    var rowOffset = y * width;
+                    for (var x = 0; x < width; x++)
                     {
-                        changed.Add(new ChangedCell(x, y, currCell));
+                        var index = rowOffset + x;
+                        if (!CellsEqualFast(in prevCells[index], in currCells[index]))
+                        {
+                            AppendRowCells(changed, currCells, y, width, rowOffset);
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                for (var y = 0; y < height; y++)
+                {
+                    var rowOffset = y * width;
+                    for (var x = 0; x < width; x++)
+                    {
+                        var index = rowOffset + x;
+                        ref readonly var prevCell = ref prevCells[index];
+                        ref readonly var currCell = ref currCells[index];
+
+                        if (!CellsEqualFast(in prevCell, in currCell))
+                        {
+                            changed.Add(new ChangedCell(x, y, currCell));
+                        }
                     }
                 }
             }
@@ -97,18 +116,37 @@ public static class SurfaceComparer
             return true;
         }
 
-        for (var y = 0; y < height; y++)
+        if (emitFullDirtyRows)
         {
-            var rowOffset = y * width;
-            for (var x = 0; x < width; x++)
+            for (var y = 0; y < height; y++)
             {
-                var index = rowOffset + x;
-                var prevCell = prevCells[index];
-                var currCell = currCells[index];
-
-                if (!CellsEqual(prevCell, currCell))
+                var rowOffset = y * width;
+                for (var x = 0; x < width; x++)
                 {
-                    changed.Add(new ChangedCell(x, y, currCell));
+                    var index = rowOffset + x;
+                    if (!CellsEqual(prevCells[index], currCells[index]))
+                    {
+                        AppendRowCells(changed, currCells, y, width, rowOffset);
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var rowOffset = y * width;
+                for (var x = 0; x < width; x++)
+                {
+                    var index = rowOffset + x;
+                    var prevCell = prevCells[index];
+                    var currCell = currCells[index];
+
+                    if (!CellsEqual(prevCell, currCell))
+                    {
+                        changed.Add(new ChangedCell(x, y, currCell));
+                    }
                 }
             }
         }
@@ -117,6 +155,41 @@ public static class SurfaceComparer
         // which is exactly the order SortChanges produces. Skipping the sort
         // saves an O(N log N) pass on every frame.
         return false;
+    }
+
+    /// <summary>
+    /// Populates <paramref name="dest"/> with every cell of <paramref name="surface"/> in
+    /// row-major order, including default/unwritten cells.
+    /// </summary>
+    /// <returns>
+    /// <see cref="Surface.IsFastPathEligible"/> of <paramref name="surface"/>.
+    /// </returns>
+    internal static bool FillFullDiffInto(Surface surface, SurfaceDiff dest)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(dest);
+
+        var changed = dest.MutableCells;
+        changed.Clear();
+
+        var width = surface.Width;
+        var height = surface.Height;
+        var cells = surface.CellsUnsafe;
+
+        for (var y = 0; y < height; y++)
+        {
+            AppendRowCells(changed, cells, y, width, y * width);
+        }
+
+        return surface.IsFastPathEligible;
+    }
+
+    private static void AppendRowCells(List<ChangedCell> changed, SurfaceCell[] cells, int y, int width, int rowOffset)
+    {
+        for (var x = 0; x < width; x++)
+        {
+            changed.Add(new ChangedCell(x, y, cells[rowOffset + x]));
+        }
     }
 
     /// <summary>

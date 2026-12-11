@@ -168,6 +168,7 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
     // Surface RenderChild caching (opt-in).
     private readonly bool _enableRenderCaching;
     private readonly bool _useSoftWrapEmission;
+    private readonly bool _emitFullDirtyRows;
     
     // Surface rendering double-buffer
     private Surface? _currentSurface;
@@ -312,6 +313,7 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
 
         _enableRenderCaching = options.EnableRenderCaching;
         _useSoftWrapEmission = options.UseSoftWrapEmission;
+        _emitFullDirtyRows = options.EmitFullDirtyRows;
 
         _surfacePool = options.EnableSurfacePooling
             ? new SurfacePool(options.SurfacePoolMaxSurfacesPerBucket, options.SurfacePoolMaxIdleFrames)
@@ -1379,11 +1381,13 @@ public class Hex1bApp : IDisposable, IAsyncDisposable, IDiagnosticTreeProvider
         bool fastPathTaken;
         if (_isFirstFrame || _previousSurface == null)
         {
-            fastPathTaken = SurfaceComparer.CompareToEmptyInto(_currentSurface, _frameDiff);
+            fastPathTaken = _emitFullDirtyRows
+                ? SurfaceComparer.FillFullDiffInto(_currentSurface, _frameDiff)
+                : SurfaceComparer.CompareToEmptyInto(_currentSurface, _frameDiff);
         }
         else
         {
-            fastPathTaken = SurfaceComparer.CompareInto(_previousSurface, _currentSurface, _frameDiff);
+            fastPathTaken = SurfaceComparer.CompareInto(_previousSurface, _currentSurface, _frameDiff, _emitFullDirtyRows);
         }
         var diff = _frameDiff;
         _metrics.SurfaceDiffDuration.Record(Stopwatch.GetElapsedTime(diffStart).TotalMilliseconds);
