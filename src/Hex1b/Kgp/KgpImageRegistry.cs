@@ -37,20 +37,21 @@ internal class KgpImageRegistry
 
     /// <summary>
     /// Registers a rectangular occluder (typically a window's bounds) at the given layer.
-    /// Any KGP image at a lower layer that overlaps this rectangle will be shredded.
+    /// Any KGP image at a lower layer that overlaps this rectangle will be shredded
+    /// unless <paramref name="occludesBelowText"/> is false and the image renders below text.
     /// </summary>
-    public void RegisterOccluder(int x, int y, int width, int height)
+    public void RegisterOccluder(int x, int y, int width, int height, bool occludesBelowText = true)
     {
-        _occluders.Add(new OccluderEntry(_currentLayer, new Rect(x, y, width, height)));
+        _occluders.Add(new OccluderEntry(_currentLayer, new Rect(x, y, width, height), occludesBelowText));
     }
 
     /// <summary>
     /// Registers a rectangular occluder at the specified layer (rather than the current layer).
     /// Used when the occluder must match a previously pushed layer.
     /// </summary>
-    public void RegisterOccluder(int x, int y, int width, int height, int atLayer)
+    public void RegisterOccluder(int x, int y, int width, int height, int atLayer, bool occludesBelowText = true)
     {
-        _occluders.Add(new OccluderEntry(atLayer, new Rect(x, y, width, height)));
+        _occluders.Add(new OccluderEntry(atLayer, new Rect(x, y, width, height), occludesBelowText));
     }
 
     /// <summary>

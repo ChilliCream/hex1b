@@ -52,6 +52,9 @@ internal static class KgpOcclusionSolver
                 if (occluder.Layer <= image.Layer)
                     continue; // Same or lower layer — no occlusion
 
+                if (!occluder.OccludesBelowText && image.Data.ZIndex < 0)
+                    continue; // Transparent-background text overlays BelowText KGP images
+
                 visibleRects = SubtractFromAll(visibleRects, occluder.Bounds);
 
                 if (visibleRects.Count == 0)

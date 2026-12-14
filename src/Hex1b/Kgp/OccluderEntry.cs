@@ -7,4 +7,5 @@ namespace Hex1b.Kgp;
 /// </summary>
 internal readonly record struct OccluderEntry(
     int Layer,
-    Rect Bounds);
+    Rect Bounds,
+    bool OccludesBelowText = true);
