@@ -174,22 +174,30 @@ public class SurfaceRenderContext : Hex1bRenderContext
         if (_kgpRegistry == null || !childSurface.HasWrittenContent || visibleBounds is null)
             return;
 
-        var cb = childSurface.WrittenContentBounds;
-        var contentBounds = new Rect(
-            child.Bounds.X + cb.X,
-            child.Bounds.Y + cb.Y,
-            cb.Width,
-            cb.Height);
-        var clippedBounds = IntersectRects(contentBounds, visibleBounds.Value);
-        if (clippedBounds is null)
-            return;
+        if (childSurface.HasOpaqueContent)
+            RegisterClippedOccluder(childSurface.OpaqueContentBounds, occludesBelowText: true);
 
-        _kgpRegistry.RegisterOccluder(
-            clippedBounds.Value.X,
-            clippedBounds.Value.Y,
-            clippedBounds.Value.Width,
-            clippedBounds.Value.Height,
-            layer);
+        if (!childSurface.HasOpaqueContent || childSurface.WrittenContentBounds != childSurface.OpaqueContentBounds)
+            RegisterClippedOccluder(childSurface.WrittenContentBounds, occludesBelowText: false);
+
+        void RegisterClippedOccluder(Rect localBounds, bool occludesBelowText)
+        {
+            var absoluteBounds = new Rect(
+                child.Bounds.X + localBounds.X,
+                child.Bounds.Y + localBounds.Y,
+                localBounds.Width,
+                localBounds.Height);
+            if (IntersectRects(absoluteBounds, visibleBounds.Value) is not { } clipped)
+                return;
+
+            _kgpRegistry.RegisterOccluder(
+                clipped.X,
+                clipped.Y,
+                clipped.Width,
+                clipped.Height,
+                layer,
+                occludesBelowText);
+        }
     }
 
     /// <summary>

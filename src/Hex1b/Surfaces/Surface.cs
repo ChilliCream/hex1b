@@ -43,6 +43,14 @@ public sealed class Surface : ISurfaceSource
     private int _contentMaxY = -1;
     private int _contentMinY;
 
+    // Track the bounding box of cells written with an opaque (non-default) background.
+    // Transparent-background text overlays BelowText KGP images, whereas opaque regions
+    // (windows, menus, filled panels) occlude both BelowText and AboveText KGP images.
+    private int _opaqueMaxX = -1;
+    private int _opaqueMinX;
+    private int _opaqueMaxY = -1;
+    private int _opaqueMinY;
+
     // Latched flag indicating that at least one cell on this surface has a value
     // that the fast diff path cannot safely ignore: wide/continuation cells,
     // multi-codepoint graphemes, underline state, or tracked refs (sixel/kgp/hyperlink).
@@ -100,6 +108,19 @@ public sealed class Surface : ISurfaceSource
         : new Rect(0, 0, 0, 0);
 
     /// <summary>
+    /// Gets whether any cells have been written with an opaque (non-default) background.
+    /// </summary>
+    internal bool HasOpaqueContent => _opaqueMaxX >= 0;
+
+    /// <summary>
+    /// Gets the bounding rectangle of all cells with an opaque (non-default) background
+    /// in surface-local coordinates. Returns a zero-size rectangle if none have been written.
+    /// </summary>
+    internal Rect OpaqueContentBounds => _opaqueMaxX >= 0
+        ? new Rect(_opaqueMinX, _opaqueMinY, _opaqueMaxX - _opaqueMinX + 1, _opaqueMaxY - _opaqueMinY + 1)
+        : new Rect(0, 0, 0, 0);
+
+    /// <summary>
     /// Gets the total number of cells in the surface.
     /// </summary>
     public int CellCount => Width * Height;
@@ -137,6 +158,8 @@ public sealed class Surface : ISurfaceSource
         Array.Fill(_cells, SurfaceCells.Empty);
         _contentMinX = width;
         _contentMinY = height;
+        _opaqueMinX = width;
+        _opaqueMinY = height;
     }
 
     /// <summary>
@@ -173,7 +196,11 @@ public sealed class Surface : ISurfaceSource
             
             // Track content bounding box
             if (value != SurfaceCells.Empty)
+            {
                 ExpandContentBounds(x, y);
+                if (HasOpaqueBackground(value.Background))
+                    ExpandOpaqueBounds(x, y);
+            }
 
             SetCellInternal(index, value);
         }
@@ -234,7 +261,11 @@ public sealed class Surface : ISurfaceSource
             
             // Track content bounding box
             if (cell != SurfaceCells.Empty)
+            {
                 ExpandContentBounds(x, y);
+                if (HasOpaqueBackground(cell.Background))
+                    ExpandOpaqueBounds(x, y);
+            }
 
             SetCellInternal(index, cell);
             return true;
@@ -299,9 +330,17 @@ public sealed class Surface : ISurfaceSource
         _kgpCount = cell.HasKgp ? CellCount : 0;
         _hasComplexContent = IsCellComplex(cell);
         if (cell != SurfaceCells.Empty && Width > 0 && Height > 0)
+        {
             SetContentBoundsToFull();
+            if (HasOpaqueBackground(cell.Background))
+                SetOpaqueBoundsToFull();
+            else
+                ResetOpaqueBounds();
+        }
         else
+        {
             ResetContentBounds();
+        }
     }
 
     /// <summary>
@@ -322,6 +361,11 @@ public sealed class Surface : ISurfaceSource
         {
             ExpandContentBounds(startX, startY);
             ExpandContentBounds(endX - 1, endY - 1);
+            if (HasOpaqueBackground(cell.Background))
+            {
+                ExpandOpaqueBounds(startX, startY);
+                ExpandOpaqueBounds(endX - 1, endY - 1);
+            }
         }
 
         // Cell is loop-invariant, so we mark complexity once up-front
@@ -444,8 +488,14 @@ public sealed class Surface : ISurfaceSource
 
         if (columnsWritten > 0 && startX >= 0)
         {
+            var endX = Math.Min(currentX - 1, Width - 1);
             ExpandContentBounds(startX, y);
-            ExpandContentBounds(Math.Min(currentX - 1, Width - 1), y);
+            ExpandContentBounds(endX, y);
+            if (HasOpaqueBackground(background))
+            {
+                ExpandOpaqueBounds(startX, y);
+                ExpandOpaqueBounds(endX, y);
+            }
         }
 
         return columnsWritten;
@@ -468,6 +518,8 @@ public sealed class Surface : ISurfaceSource
 
         SetCellInternal(y * Width + x, new SurfaceCell(character.ToString(), foreground, background, attributes, 1));
         ExpandContentBounds(x, y);
+        if (HasOpaqueBackground(background))
+            ExpandOpaqueBounds(x, y);
         return true;
     }
 
@@ -494,7 +546,11 @@ public sealed class Surface : ISurfaceSource
         }
         // After FillBackground, every cell has content (either rendered or bgCell)
         if (Width > 0 && Height > 0)
+        {
             SetContentBoundsToFull();
+            if (!background.IsDefault)
+                SetOpaqueBoundsToFull();
+        }
     }
 
     /// <summary>
@@ -513,6 +569,11 @@ public sealed class Surface : ISurfaceSource
         {
             ExpandContentBounds(startX, startY);
             ExpandContentBounds(endX - 1, endY - 1);
+            if (!background.IsDefault)
+            {
+                ExpandOpaqueBounds(startX, startY);
+                ExpandOpaqueBounds(endX - 1, endY - 1);
+            }
         }
 
         for (int y = startY; y < endY; y++)
@@ -690,6 +751,8 @@ public sealed class Surface : ISurfaceSource
 
                 SetCellInternal(index, srcCell);
                 ExpandContentBounds(destX, destY);
+                if (HasOpaqueBackground(srcCell.Background))
+                    ExpandOpaqueBounds(destX, destY);
             }
         }
     }
@@ -1043,11 +1106,39 @@ public sealed class Surface : ISurfaceSource
         _contentMaxY = Height - 1;
     }
 
+    private static bool HasOpaqueBackground(Hex1bColor? background)
+        => background is { IsDefault: false };
+
+    private void ExpandOpaqueBounds(int x, int y)
+    {
+        if (x < _opaqueMinX) _opaqueMinX = x;
+        if (y < _opaqueMinY) _opaqueMinY = y;
+        if (x > _opaqueMaxX) _opaqueMaxX = x;
+        if (y > _opaqueMaxY) _opaqueMaxY = y;
+    }
+
+    private void SetOpaqueBoundsToFull()
+    {
+        _opaqueMinX = 0;
+        _opaqueMinY = 0;
+        _opaqueMaxX = Width - 1;
+        _opaqueMaxY = Height - 1;
+    }
+
+    private void ResetOpaqueBounds()
+    {
+        _opaqueMinX = Width;
+        _opaqueMinY = Height;
+        _opaqueMaxX = -1;
+        _opaqueMaxY = -1;
+    }
+
     private void ResetContentBounds()
     {
         _contentMinX = Width;
         _contentMinY = Height;
         _contentMaxX = -1;
         _contentMaxY = -1;
+        ResetOpaqueBounds();
     }
 }

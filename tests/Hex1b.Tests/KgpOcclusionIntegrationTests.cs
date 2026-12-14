@@ -845,6 +845,136 @@ public class KgpOcclusionIntegrationTests
     }
 
     [TestMethod]
+    public async Task ZStack_TransparentTextOverBelowTextKgp_PreservesFullPlacement()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities
+        {
+            SupportsKgp = true,
+            SupportsTrueColor = true,
+            Supports256Colors = true,
+        });
+
+        using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(workload)
+            .WithHeadless(new TerminalCapabilities { SupportsKgp = true })
+            .WithDimensions(60, 12)
+            .Build();
+
+        var imageData = CreateTestImage(64, 32);
+
+        using var app = new Hex1bApp(
+            ctx => Task.FromResult<Hex1bWidget>(
+                ctx.VScrollPanel(scroll =>
+                [
+                    scroll.ZStack(z =>
+                    [
+                        z.KgpImage(imageData, 64, 32, img => img.Text("[fallback]"), width: 31, height: 5)
+                            .BelowText()
+                            .Stretch(KgpImageStretch.Stretch),
+                        z.VStack(v =>
+                        [
+                            v.Text(""),
+                            v.Text("        Title"),
+                            v.Text("        Subtitle"),
+                            v.Text("        ~/local/project"),
+                            v.Text("")
+                        ]).FillWidth().FixedHeight(5)
+                    ]).FillWidth().FixedHeight(5)
+                ]).Fill()
+            ),
+            new Hex1bAppOptions
+            {
+                WorkloadAdapter = workload,
+                EnableRenderCaching = false
+            }
+        );
+
+        var runTask = app.RunAsync(TestContext.Current.CancellationToken);
+
+        var snapshot = await new Hex1bTerminalInputSequenceBuilder()
+            .WaitUntil(s => s.ContainsText("~/local/project") && s.KgpPlacements.Count > 0, TimeSpan.FromSeconds(5))
+            .Wait(TimeSpan.FromMilliseconds(100))
+            .Capture("zstack-below-text")
+            .Ctrl().Key(Hex1bKey.C)
+            .Build()
+            .ApplyWithCaptureAsync(terminal, TestContext.Current.CancellationToken);
+
+        await runTask;
+
+        Assert.IsNotNull(snapshot);
+        Assert.AreEqual(1, snapshot.KgpPlacements.Count);
+        var placement = snapshot.KgpPlacements[0];
+        Assert.AreEqual(0, placement.Column);
+        Assert.AreEqual(0, placement.Row);
+        Assert.AreEqual(31u, placement.DisplayColumns);
+        Assert.AreEqual(5u, placement.DisplayRows);
+    }
+
+    [TestMethod]
+    public async Task ZStack_OpaqueBackgroundOverBelowTextKgp_ShredsBehindPanel()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities
+        {
+            SupportsKgp = true,
+            SupportsTrueColor = true,
+            Supports256Colors = true,
+        });
+
+        using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(workload)
+            .WithHeadless(new TerminalCapabilities { SupportsKgp = true })
+            .WithDimensions(60, 12)
+            .Build();
+
+        var imageData = CreateTestImage(64, 32);
+
+        using var app = new Hex1bApp(
+            ctx => Task.FromResult<Hex1bWidget>(
+                ctx.VScrollPanel(scroll =>
+                [
+                    scroll.ZStack(z =>
+                    [
+                        z.KgpImage(imageData, 64, 32, img => img.Text("[fallback]"), width: 31, height: 5)
+                            .BelowText()
+                            .Stretch(KgpImageStretch.Stretch),
+                        z.VStack(v =>
+                        [
+                            v.HStack(h =>
+                            [
+                                new BackgroundPanelWidget(
+                                    Hex1b.Theming.Hex1bColor.Black,
+                                    h.Text("Overlay"))
+                                    .FixedWidth(8)
+                                    .FixedHeight(2)
+                            ])
+                        ])
+                    ]).FillWidth().FixedHeight(5)
+                ]).Fill()
+            ),
+            new Hex1bAppOptions
+            {
+                WorkloadAdapter = workload,
+                EnableRenderCaching = false
+            }
+        );
+
+        var runTask = app.RunAsync(TestContext.Current.CancellationToken);
+
+        var snapshot = await new Hex1bTerminalInputSequenceBuilder()
+            .WaitUntil(s => s.ContainsText("Overlay") && s.KgpPlacements.Count > 0, TimeSpan.FromSeconds(5))
+            .Wait(TimeSpan.FromMilliseconds(100))
+            .Capture("zstack-opaque-panel")
+            .Ctrl().Key(Hex1bKey.C)
+            .Build()
+            .ApplyWithCaptureAsync(terminal, TestContext.Current.CancellationToken);
+
+        await runTask;
+
+        Assert.IsNotNull(snapshot);
+        Assert.IsTrue(snapshot.KgpPlacements.Count >= 2, $"Expected opaque panel to shred BelowText image, got {snapshot.KgpPlacements.Count}");
+    }
+
+    [TestMethod]
     public async Task ResizeFrame_WithKgp_DeletesPlacementsBeforeClear_ThenRetransmitsOnFollowUpFrame()
     {
         using var workload = new Hex1bAppWorkloadAdapter(new TerminalCapabilities

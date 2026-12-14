@@ -7,7 +7,7 @@ namespace Hex1b.Tests;
 [TestClass]
 public class KgpOcclusionSolverTests
 {
-    private static KgpCellData MakeKgpData(uint imageId, int cellW, int cellH, int pixelW = 100, int pixelH = 100)
+    private static KgpCellData MakeKgpData(uint imageId, int cellW, int cellH, int pixelW = 100, int pixelH = 100, int zIndex = -1)
     {
         var hash = new byte[32];
         hash[0] = (byte)(imageId >> 24);
@@ -16,7 +16,7 @@ public class KgpOcclusionSolverTests
         hash[3] = (byte)(imageId);
         return new KgpCellData(
             $"\x1b_Ga=t,f=32,s={pixelW},v={pixelH},i={imageId},t=d,q=2;AAAA\x1b\\",
-            imageId, cellW, cellH, (uint)pixelW, (uint)pixelH, hash);
+            imageId, cellW, cellH, (uint)pixelW, (uint)pixelH, hash, zIndex: zIndex);
     }
 
     [TestMethod]
@@ -435,5 +435,34 @@ public class KgpOcclusionSolverTests
 
         // Full height must be preserved
         Assert.AreEqual(64, cTop.ClipH + cLeft.ClipH + cBottom.ClipH);
+    }
+
+    [TestMethod]
+    public void ComputeFragments_TransparentOccluder_DoesNotShredBelowText_ShredsAboveText()
+    {
+        var belowData = MakeKgpData(1, 20, 5, 100, 50, zIndex: -1);
+        var aboveData = MakeKgpData(2, 20, 5, 100, 50, zIndex: 1);
+
+        var registry = new KgpImageRegistry();
+        registry.RegisterImage(belowData, 0, 0);
+        registry.RegisterImage(aboveData, 0, 0);
+        registry.PushLayer();
+        registry.RegisterOccluder(8, 1, 12, 3, occludesBelowText: false);
+
+        var fragments = KgpOcclusionSolver.ComputeFragments(registry);
+
+        var belowFragments = fragments.Where(f => f.ImageId == 1).ToList();
+        Assert.AreEqual(1, belowFragments.Count);
+        Assert.AreEqual(20, belowFragments[0].CellWidth);
+        Assert.AreEqual(5, belowFragments[0].CellHeight);
+
+        var aboveFragments = fragments.Where(f => f.ImageId == 2).ToList();
+        Assert.IsTrue(aboveFragments.Count >= 2, $"Expected AboveText image to be shredded by transparent text occluder, got {aboveFragments.Count}");
+
+        // Opaque occluder still shreds BelowText images too
+        registry.RegisterOccluder(8, 1, 12, 3, occludesBelowText: true);
+        var opaqueFragments = KgpOcclusionSolver.ComputeFragments(registry);
+        var opaqueBelow = opaqueFragments.Where(f => f.ImageId == 1).ToList();
+        Assert.IsTrue(opaqueBelow.Count >= 2, $"Expected BelowText image to be shredded by opaque occluder, got {opaqueBelow.Count}");
     }
 }
