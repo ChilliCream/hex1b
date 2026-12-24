@@ -99,10 +99,10 @@ public sealed partial class Hex1bTerminal
         }
     }
 
-    internal void ResetBrowserView(Hwt1ViewState view)
+    internal bool ResetBrowserView(Hwt1ViewState view)
     {
         lock (_bufferLock)
-            view.GoLive();
+            return view.GoLive();
     }
 
     internal bool TryCaptureBrowserSnapshot(Hwt1ViewState view,

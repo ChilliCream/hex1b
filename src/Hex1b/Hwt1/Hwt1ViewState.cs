@@ -51,8 +51,11 @@ internal sealed class Hwt1ViewState
         _topRowId = top == buffer.HistoryCount ? null : buffer.RowId(top);
     }
 
-    internal void GoLive()
+    /// <returns>Whether the view showed history, a selection or a copy result before.</returns>
+    internal bool GoLive()
     {
+        if (_topRowId is null && _status == "none" && _copy is null)
+            return false;
         _topRowId = null;
         _anchorId = _cursorId = _resolvedStartId = _resolvedEndId = null;
         _resolvedRowIds = [];
@@ -60,6 +63,7 @@ internal sealed class Hwt1ViewState
         _selectedText = null;
         _status = "none";
         _copy = null;
+        return true;
     }
 
     internal void Handle(JsonElement command, TerminalTextBuffer buffer)

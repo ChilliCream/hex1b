@@ -542,16 +542,14 @@ public sealed class Hwt1PresentationAdapter :
                     text = Hwt1Input.EncodePaste(text, terminal);
                 if (IsReadOnly)
                     break;
-                terminal.ResetBrowserView(_view);
-                InvalidatePresentation();
+                ReturnToLive(terminal);
                 await SendInputAsync(Encoding.UTF8.GetBytes(text), linked.Token);
                 break;
             case "key":
                 var key = Hwt1Input.EncodeKey(command, terminal);
                 if (IsReadOnly)
                     break;
-                terminal.ResetBrowserView(_view);
-                InvalidatePresentation();
+                ReturnToLive(terminal);
                 await SendInputAsync(Encoding.UTF8.GetBytes(key), linked.Token);
                 break;
             case "mouse":
@@ -572,6 +570,13 @@ public sealed class Hwt1PresentationAdapter :
             default:
                 throw new InvalidDataException("Unknown HWT1 command.");
         }
+    }
+
+    private void ReturnToLive(Hex1bTerminal terminal)
+    {
+        // An unchanged frame would hold back the echo of this input until the client acknowledges it.
+        if (terminal.ResetBrowserView(_view))
+            InvalidatePresentation();
     }
 
     private async Task SendInputAsync(byte[] input, CancellationToken cancellationToken)

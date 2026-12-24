@@ -618,6 +618,26 @@ public class Hwt1PresentationAdapterTests
     }
 
     [TestMethod]
+    [DataRow("""{"type":"input","text":"a"}""")]
+    [DataRow("""{"type":"paste","text":"a"}""")]
+    [DataRow("""{"type":"key","key":"a"}""")]
+    public async Task HandleMessageAsync_InputInLiveView_LeavesTheNextFrameToTheEcho(string json)
+    {
+        await using var presentation = new Hwt1PresentationAdapter(20, 10);
+        await using var terminal = CreateTerminal(presentation, new RecordingWorkload());
+        await presentation.ReadFrameAsync();
+        await presentation.HandleMessageAsync("""{"type":"ack","revision":1}"""u8.ToArray());
+
+        await presentation.HandleMessageAsync(Encoding.UTF8.GetBytes(json));
+        var next = presentation.ReadFrameAsync().AsTask();
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("a"));
+        presentation.InvalidatePresentation();
+
+        var bytes = await next.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("a", ReadFirstCellText(bytes));
+    }
+
+    [TestMethod]
     public async Task HandleMessageAsync_LargePaste_WritesItAsOnePaste()
     {
         var workload = new RecordingWorkload();
