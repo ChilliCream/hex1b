@@ -80,6 +80,11 @@ public sealed class Hex1bTerminalChildProcess : IHex1bTerminalWorkloadAdapter
     /// <param name="inheritEnvironment">Whether to inherit the parent's environment variables.</param>
     /// <param name="initialWidth">Initial terminal width in columns.</param>
     /// <param name="initialHeight">Initial terminal height in rows.</param>
+    /// <param name="cellPixelWidth">
+    /// Cell width from which Unix programs learn the terminal width in pixels, for example to size images.
+    /// Zero reports no pixel size. Has no effect on Windows.
+    /// </param>
+    /// <param name="cellPixelHeight">Cell height for the terminal height in pixels, like <paramref name="cellPixelWidth"/>.</param>
     public Hex1bTerminalChildProcess(
         string fileName,
         string[] arguments,
@@ -87,7 +92,9 @@ public sealed class Hex1bTerminalChildProcess : IHex1bTerminalWorkloadAdapter
         Dictionary<string, string>? environment = null,
         bool inheritEnvironment = true,
         int initialWidth = 80,
-        int initialHeight = 24)
+        int initialHeight = 24,
+        int cellPixelWidth = 0,
+        int cellPixelHeight = 0)
         : this(
             fileName,
             arguments,
@@ -96,7 +103,10 @@ public sealed class Hex1bTerminalChildProcess : IHex1bTerminalWorkloadAdapter
             inheritEnvironment,
             initialWidth,
             initialHeight,
-            timeout => CreatePtyHandle(unixPtyStartupTimeout: timeout))
+            timeout => CreatePtyHandle(
+                unixPtyStartupTimeout: timeout,
+                cellPixelWidth: cellPixelWidth,
+                cellPixelHeight: cellPixelHeight))
     {
     }
 
@@ -414,11 +424,13 @@ public sealed class Hex1bTerminalChildProcess : IHex1bTerminalWorkloadAdapter
         WindowsPtyMode windowsPtyMode = WindowsPtyMode.RequireProxy,
         string? windowsPtyHostPath = null,
         TimeSpan? unixPtyStartupTimeout = null,
-        string? windowsPtyProxySocketPath = null)
+        string? windowsPtyProxySocketPath = null,
+        int cellPixelWidth = 0,
+        int cellPixelHeight = 0)
     {
         if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
         {
-            return new UnixPtyHandle(unixPtyStartupTimeout ?? UnixPtyStartupOptions.DefaultTimeout);
+            return new UnixPtyHandle(unixPtyStartupTimeout, cellPixelWidth, cellPixelHeight);
         }
         else if (OperatingSystem.IsWindows())
         {

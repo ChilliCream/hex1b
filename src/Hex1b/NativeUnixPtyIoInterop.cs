@@ -2,15 +2,9 @@ using System.Runtime.InteropServices;
 
 namespace Hex1b;
 
-internal sealed partial class NativeUnixPtyIoInterop : IUnixPtyIoInterop
+internal sealed partial class NativeUnixPtyIoInterop(int cellPixelWidth = 0, int cellPixelHeight = 0) : IUnixPtyIoInterop
 {
     private const short POLLOUT = 0x0004;
-
-    public static NativeUnixPtyIoInterop Instance { get; } = new();
-
-    private NativeUnixPtyIoInterop()
-    {
-    }
 
     public int PollWrite(int fd, int timeoutMs, out short revents, out int error)
     {
@@ -41,7 +35,7 @@ internal sealed partial class NativeUnixPtyIoInterop : IUnixPtyIoInterop
     }
 
     public int Resize(int fd, int width, int height)
-        => PtyResize(fd, width, height);
+        => PtyResize(fd, width, height, width * cellPixelWidth, height * cellPixelHeight);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PollFd
@@ -58,5 +52,5 @@ internal sealed partial class NativeUnixPtyIoInterop : IUnixPtyIoInterop
     private static unsafe partial nint WriteBytes(int fd, byte* buf, nuint count);
 
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_resize", SetLastError = true)]
-    private static partial int PtyResize(int masterFd, int width, int height);
+    private static partial int PtyResize(int masterFd, int width, int height, int pixelWidth, int pixelHeight);
 }

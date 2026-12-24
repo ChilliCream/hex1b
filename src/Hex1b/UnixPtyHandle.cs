@@ -34,13 +34,15 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     internal int MasterFileDescriptor => _masterFd;
     internal bool IsDisposedForPoller => _disposed;
 
-    public UnixPtyHandle(TimeSpan? startupTimeout = null)
-        : this(startupTimeout ?? UnixPtyStartupOptions.DefaultTimeout, TimeProvider.System, new NativeUnixPtyStartupInterop())
+    public UnixPtyHandle(TimeSpan? startupTimeout = null, int cellPixelWidth = 0, int cellPixelHeight = 0)
+        : this(startupTimeout ?? UnixPtyStartupOptions.DefaultTimeout, TimeProvider.System,
+            new NativeUnixPtyStartupInterop(cellPixelWidth, cellPixelHeight),
+            new NativeUnixPtyIoInterop(cellPixelWidth, cellPixelHeight))
     {
     }
 
     internal UnixPtyHandle(TimeSpan startupTimeout, TimeProvider timeProvider, IUnixPtyStartupInterop startupInterop)
-        : this(startupTimeout, timeProvider, startupInterop, NativeUnixPtyIoInterop.Instance)
+        : this(startupTimeout, timeProvider, startupInterop, new NativeUnixPtyIoInterop())
     {
     }
 

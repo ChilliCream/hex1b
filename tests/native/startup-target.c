@@ -17,9 +17,9 @@ int main(int argc, char** argv)
     char cwd[4096];
     struct winsize size = {0};
     if (!getcwd(cwd, sizeof(cwd)) || ioctl(0, TIOCGWINSZ, &size) < 0) return 90;
-    printf("cwd=%s\nargv0=%s\nargc=%d\narg=%s\ntoken=%s\nsize=%dx%d\ntty=%d\n",
+    printf("cwd=%s\nargv0=%s\nargc=%d\narg=%s\ntoken=%s\nsize=%dx%d pixels=%dx%d\ntty=%d\n",
         cwd, argv[0], argc, argc > 1 ? argv[1] : "",
-        getenv("TOKEN") ? getenv("TOKEN") : "", size.ws_col, size.ws_row,
+        getenv("TOKEN") ? getenv("TOKEN") : "", size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel,
         isatty(0) && isatty(1) && isatty(2));
     const char* code = getenv("EXIT_CODE");
     return code ? atoi(code) : 0;
