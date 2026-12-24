@@ -21,6 +21,8 @@ interface MouseInspection {
   extend?: (point: TerminalPoint) => void;
   scroll?: (delta: number, endpoint?: TerminalPoint) => void;
   end?: (cancelled: boolean) => void;
+  /** A gesture selected text on purpose. A plain click selects its cell without this call. */
+  complete?: () => void;
   resolve?: (input: TerminalInput) => InputDecision;
   execute?: (decision: Extract<InputDecision, { action: unknown }>, input: TerminalInput) => void;
   hyperlink?: (point: TerminalPoint) => PointerHyperlink | null;
@@ -296,6 +298,8 @@ export function captureMouse(canvas: HTMLCanvasElement, send: (command: MouseCom
       const completed = selectionClick;
       cancel(false, false);
       completedClick = completed;
+      if (completed && (completed.dragged || completed.extend || completed.mode === "word" || completed.mode === "line"))
+        inspection.complete?.();
       return;
     }
     if (position) changeButtons(event, position);
@@ -308,8 +312,10 @@ export function captureMouse(canvas: HTMLCanvasElement, send: (command: MouseCom
     click.count = event.detail;
     // Some browsers expose native multiclick counts only on click, not pointerdown.
     const mode = event.detail >= 3 ? "line" : event.detail === 2 ? "word" : "character";
-    if (!completed.extend && completed.mode !== "rectangle" && mode !== completed.mode)
+    if (!completed.extend && completed.mode !== "rectangle" && mode !== completed.mode) {
       inspection.begin?.(completed.point, { mode, extend: false });
+      if (mode !== "character") inspection.complete?.();
+    }
   }, options);
   canvas.addEventListener("pointercancel", () => cancel(), options);
   canvas.addEventListener("pointerleave", () => {
