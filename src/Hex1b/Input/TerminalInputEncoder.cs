@@ -112,7 +112,10 @@ internal static class TerminalInputEncoder
             for (var index = 0; index < source.Length; index++)
                 target[index] = char.IsControl(source[index]) && source[index] is not ('\t' or '\n' or '\r') ? ' ' : source[index];
         });
-        return modes.BracketedPaste ? "\x1b[200~" + text + "\x1b[201~" : text;
+        // Without the markers a program cannot tell a paste from typing, so a line break is the Enter key.
+        return modes.BracketedPaste
+            ? "\x1b[200~" + text + "\x1b[201~"
+            : text.Replace("\r\n", "\r", StringComparison.Ordinal).Replace('\n', '\r');
     }
 
     internal static TerminalMouseInput MouseInput(Hex1bMouseEvent input)
