@@ -3130,13 +3130,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         {
             ClearScreenRow(y, 0, _width - 1, eraseCell, impacts, respectProtection);
         }
-        if (!respectProtection)
-        {
-            _currentForeground = null;
-            _currentBackground = null;
-            _currentUnderlineColor = null;
-            _currentUnderlineStyle = UnderlineStyle.None;
-        }
     }
     
     /// <summary>
@@ -3150,10 +3143,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         {
             ClearScreenRow(y, 0, _width - 1, TerminalCell.Empty, null, damageSixel: false);
         }
-        _currentForeground = null;
-        _currentBackground = null;
-        _currentUnderlineColor = null;
-        _currentUnderlineStyle = UnderlineStyle.None;
     }
 
     /// <summary>
