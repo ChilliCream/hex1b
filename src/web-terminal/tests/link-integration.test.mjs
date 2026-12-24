@@ -207,12 +207,12 @@ test("Blocked and disabled OSC 8 spans reserve text against inferred targets", a
   assert.equal(pointer(view, "pointermove").title, "");
 });
 
-test("Unchanged frame content rebases links without resolver work and stale gestures are cancelled", async t => {
+test("A frame with unchanged text keeps links and a started click without resolver work", async t => {
   const workers = browser(t);
   let resolutions = 0;
-  let activations = 0;
+  const revisions = [];
   const view = await mounting(t, workers, {
-    actions: { inspect: linkAction(() => { activations++; }) },
+    actions: { inspect: linkAction((_, link) => { revisions.push(link.revision); }) },
     links: { detection: { rules: [{
       id: "web", builtin: "url", action: "inspect",
       resolve: match => { resolutions++; return { target: match.text }; }
@@ -227,15 +227,43 @@ test("Unchanged frame content rebases links without resolver work and stale gest
   assert.equal(resolutions, before);
   pointer(view, "pointerdown");
   await present(view, { columns: 60, rows: 3, revision: 2, title: "metadata only" });
-  await linksPresented(view, workers, "https://example.test/");
   pointer(view, "pointerup");
-  assert.equal(activations, 0);
+  assert.deepEqual(revisions, [2]);
   assert.equal(resolutions, before);
+  await linksPresented(view, workers, "https://example.test/");
   pointer(view, "pointerdown");
   pointer(view, "pointerup");
-  assert.equal(activations, 1);
+  assert.deepEqual(revisions, [2, 2]);
   await nextTurn();
   assert.deepEqual(view.worker.commands.filter(command => command.type === "ack").map(command => command.revision), [1, 2]);
+});
+
+test("Text that changes under a started click cancels it, for detected and OSC 8 links", async t => {
+  const workers = browser(t);
+  const targets = [];
+  const view = await mounting(t, workers, {
+    actions: { inspect: linkAction((_, link) => targets.push(link.target)) },
+    links: { osc8: { action: "inspect" }, detection: { rules: [{ id: "web", builtin: "url", action: "inspect" }] } }
+  });
+  await view.worker.request("open");
+  await present(view, screen("https://example.test/one"));
+  await view.promise;
+  await linksPresented(view, workers, "https://example.test/one");
+  pointer(view, "pointerdown");
+  await present(view, { ...screen("https://example.test/two"), revision: 2, full: true });
+  await linksPresented(view, workers, "https://example.test/two");
+  pointer(view, "pointerup");
+  assert.deepEqual(targets, []);
+
+  const labelled = (revision, uri) => ({ ...screen("label"), revision, full: true,
+    hyperlinks: [{ row: 1, startColumn: 1, endColumn: 6, uri }] });
+  await present(view, labelled(3, "https://example.test/three"));
+  await linksPresented(view, workers, "https://example.test/three");
+  pointer(view, "pointerdown");
+  await present(view, labelled(4, "https://example.test/four"));
+  await linksPresented(view, workers, "https://example.test/four");
+  pointer(view, "pointerup");
+  assert.deepEqual(targets, []);
 });
 
 test("A pathological regex times out without blocking terminal output or future detection", { timeout: 10000 }, async t => {
