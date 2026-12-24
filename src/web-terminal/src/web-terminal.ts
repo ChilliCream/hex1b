@@ -27,7 +27,7 @@ import { LinkDetection } from "./link-detection.js";
 import { normalizeLinks } from "./link-options.js";
 import type { DetectedLink, LinkDetectionSnapshot } from "./link-detection.js";
 import type { MouseCapture, PointerHyperlink } from "./mouse-input.js";
-import type { CopySelectionOptions, InputActionHandler, InputDecision, InputBinding,
+import type { CopySelectionOptions, TerminalFindDirection, TerminalFindResult, InputActionHandler, InputDecision, InputBinding,
   TerminalActionName, TerminalGeometry, TerminalInput, TerminalInputContext, TerminalPeer,
   TerminalRendererPreference, TerminalSelection, TerminalSizing, TerminalSizingState, TerminalStats, TerminalViewport,
   TerminalProgress, TerminalShellIntegration, TerminalWorkingDirectory, TerminalCommandMark,
@@ -48,6 +48,8 @@ function requiredElement<T extends Element>(root: ParentNode, selector: string, 
  * First-party HWT1 client. Owns only the element it appends, not the caller's
  * container or the server terminal. The HWT1 wire and this spike API evolve together.
  */
+const pixelRatio = () => globalThis.devicePixelRatio || 1;
+
 export class WebTerminal implements WebTerminalHandle {
   readonly element: HTMLDivElement;
   #options: WebTerminalOptions;
@@ -171,7 +173,8 @@ export class WebTerminal implements WebTerminalHandle {
     };
     this.#padding = normalizePadding(options.padding);
     this.#scrollbar = normalizeScrollbar(options.scrollbar);
-    this.#layout = terminalLayout(this.#size, this.#geometry, false, this.#sizing, this.#padding, this.#scrollbar);
+    this.#layout = terminalLayout(this.#size, this.#geometry, false, this.#sizing, this.#padding, this.#scrollbar,
+      pixelRatio());
     if (options.workerUrl !== undefined && !(options.workerUrl instanceof URL) &&
         (typeof options.workerUrl !== "string" || !options.workerUrl.trim()))
       throw new TypeError("workerUrl must be a nonempty URL string or URL");
@@ -244,13 +247,14 @@ export class WebTerminal implements WebTerminalHandle {
     if (this.#options.signal?.aborted) throw this.#options.signal.reason;
     const url = workerWebSocketUrl(this.#transport);
     const scale = this.#options.scale === undefined || this.#options.scale === "auto"
-      ? Math.min(3, Math.max(0.5, window.devicePixelRatio || 1)) : this.#options.scale;
+      ? 3 : this.#options.scale;
     if (!Number.isFinite(scale) || scale < 0.5 || scale > 3) throw new RangeError("Backing scale must be 0.5-3 or 'auto'");
     const font = normalizeFont(this.#options.font, location.href);
     this.#sizing = normalizeSizing(this.#options.sizing);
     const shadow = this.element.attachShadow({ mode: "open" });
-    shadow.innerHTML = `
-      <style>
+    // A constructed sheet also applies under a content security policy without inline styles.
+    const styles = new CSSStyleSheet();
+    styles.replaceSync(`
         ${terminalThemeCss}
         :host { display: block; }
         .viewport { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; }
@@ -271,8 +275,9 @@ export class WebTerminal implements WebTerminalHandle {
         .inspection button:focus-visible { outline: 2px solid var(--cp-view-accent); outline-offset: 2px; }
         .inspection-message { color: var(--cp-view-text-muted); max-width: 100%; }
         .inspection-message[data-level=error] { color: var(--cp-view-danger); }
-        textarea { position: absolute; width: 1px; height: 1px; opacity: 0; left: 0; top: 0; padding: 0; border: 0; resize: none; }
-      </style>
+        textarea { position: absolute; width: 1px; height: 1px; opacity: 0; left: 0; top: 0; padding: 0; border: 0; resize: none; }`);
+    shadow.adoptedStyleSheets = [styles];
+    shadow.innerHTML = `
       <div class="viewport"><div class="surface">
         <canvas aria-hidden="true"></canvas>
         <div class="highlights" part="selection-highlights" aria-hidden="true"></div>
@@ -578,7 +583,8 @@ export class WebTerminal implements WebTerminalHandle {
   }
 
   #fit() {
-    const next = terminalLayout(this.#size, this.#geometry, this.#peer.isPrimary, this.#sizing, this.#padding, this.#scrollbar);
+    const next = terminalLayout(this.#size, this.#geometry, this.#peer.isPrimary, this.#sizing, this.#padding, this.#scrollbar,
+      pixelRatio());
     const changed = JSON.stringify(next) !== JSON.stringify(this.#layout);
     this.#layout = next;
     const { width, height, left, top } = next.content;
@@ -598,12 +604,13 @@ export class WebTerminal implements WebTerminalHandle {
         if (!this.#disposed) this.#options.onLayoutChange?.(this.layout);
       });
     }
-    const dpr = window.devicePixelRatio || 1;
-    this.#post({ type: "viewport", width: Math.ceil(width * dpr), height: Math.ceil(height * dpr) });
+    const dpr = pixelRatio();
+    this.#post({ type: "viewport", width: Math.round(width * dpr), height: Math.round(height * dpr) });
   }
 
   #fittedGrid() {
-    return requestedGrid(contentSpace(this.#size, this.#padding, this.#scrollbar), this.#geometry, this.#sizing);
+    return requestedGrid(contentSpace(this.#size, this.#padding, this.#scrollbar), this.#geometry, this.#sizing,
+      pixelRatio());
   }
 
   #queueResize(includeFixed = false) {
@@ -709,6 +716,10 @@ export class WebTerminal implements WebTerminalHandle {
     this.#scrollbarController?.invalidate();
   }
   clearSelection() { this.#inspectionError = ""; this.#history.clear(); }
+  findText(text: string, direction: TerminalFindDirection): Promise<TerminalFindResult | undefined> {
+    this.#scrollbarController?.activity();
+    return this.#history.find(text, direction);
+  }
 
   /** Re-notifies selection UI hosts after an external styling/policy change. */
   refreshSelectionUI() {

@@ -9,4 +9,5 @@ internal sealed record Hwt1History(
     public Hwt1MarkerResult? MarkerResult { get; init; }
     public Hwt1MarkerPage? MarkerPage { get; init; }
     public string? ViewportError { get; init; }
+    public Hwt1FindState? Find { get; init; }
 }

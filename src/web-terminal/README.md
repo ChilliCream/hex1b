@@ -449,7 +449,7 @@ does not claim universal or individually verified bundler support.
 | `linkDetectionWorkerUrl` | Optional detection module-worker entry (`string \| URL`), parallel to `workerUrl`. |
 | `links` | Opt-in per-view text detection and OSC 8 interaction policy; `false` disables all local links. |
 | `onLinkDetectionError` | Feature-local detection diagnostics; also reported through `onStatus`. |
-| `scale` | GPU backing scale `0.5`–`3`, or `"auto"` (default, bounded device pixel ratio). |
+| `scale` | Upper limit of the GPU backing scale, `0.5`–`3`. `"auto"` (default) follows the mounted size up to `3`. |
 | `renderer` | `"auto"` (prefer WebGPU), `"webgpu"`, or `"webgl2"`; selected once per mount. |
 | `font` | One family and optional downloadable font faces; see below. |
 | `sizing` | `{ mode: "auto", fontSize?: number }` or `{ mode: "fixed", columns, rows, fontSize?: number }`. |
@@ -466,9 +466,9 @@ does not claim universal or individually verified bundler support.
 | `inputBindings`, `onInput`, `actions` | Per-view input policy and custom actions. |
 | `onSelectionUI` | Synchronous, cancelable UI notification hook. |
 
-Font size is an integer from 8–32, defaulting to 16. Import `MIN_FONT_SIZE` and
+Font size is an integer from 8–48, defaulting to 16. Import `MIN_FONT_SIZE` and
 `MAX_FONT_SIZE` from `@hex1b/web-terminal` for sizing controls. Requested fixed grids allow
-1–300 columns and 1–100 rows, matching `Hex1bTerminal`'s minimum of one cell
+1–1024 columns and 1–256 rows, matching `Hex1bTerminal`'s minimum of one cell
 in each dimension. Automatic sizing uses the same bounds. The producer still owns actual grid geometry.
 `resize()`, `setSizing()`, and automatic resize requests require primary
 ownership. `requestPrimary()` explicitly requests ownership; inspect `peer` or

@@ -2,7 +2,7 @@ import type { InputModifiers, PointerButton, SelectionMode, SelectionRange, Term
   TerminalBuffer, TerminalFont, TerminalGeometry, TerminalPeer, TerminalSize, TerminalStats,
   TerminalRendererPreference, TerminalStatusLevel, TerminalProgress, TerminalShellIntegration,
   TerminalWorkingDirectory, TerminalCommandMark, TerminalTransportCloseDetails,
-  TerminalProgramStatusInventory } from "./types.js";
+  TerminalProgramStatusInventory, TerminalFindDirection } from "./types.js";
 import type { LinkDetectionSnapshot } from "./link-detection.js";
 import type { TerminalPalette } from "./terminal-palette.js";
 import type { MarkerResult, TerminalMarker } from "./scrollbar-types.js";
@@ -21,6 +21,7 @@ export interface HistoryMetadata {
   markers?: TerminalMarker[];
   markerResult?: MarkerResult | null;
   viewportError?: string | null;
+  find?: { requestId: number; index: number; count: number } | null;
   markerPage?: { revision: string; offset: number; total: number } | null;
 }
 export interface TerminalCell {
@@ -78,6 +79,7 @@ export type TerminalCommand = InputCommand
   | { type: "selection"; action: "clear"; requestId: number }
   | { type: "selection"; action: "start" | "extend"; mode: SelectionMode;
       requestId: number; generation: string; rowId: string; column: number }
+  | { type: "find"; requestId: number; text: string; direction: TerminalFindDirection }
   | { type: "copy"; requestId: number; selectionRequestId: number; generation: string }
   | { type: "resize" | "requestPrimary"; columns: number; rows: number }
   | { type: "resync" }

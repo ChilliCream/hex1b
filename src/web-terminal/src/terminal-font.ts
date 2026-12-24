@@ -17,15 +17,16 @@ export function normalizeFont(font?: TerminalFont, baseUrl = import.meta.url): N
       if (!face || typeof face.url !== "string" || !face.url.trim()) {
         throw new TypeError("Each font face requires a URL");
       }
-      for (const field of ["weight", "style"] as const) {
-        if (face[field] !== undefined && (typeof face[field] !== "string" || face[field].length > 64)) {
+      for (const [field, limit] of [["weight", 64], ["style", 64], ["unicodeRange", 4096]] as const) {
+        if (face[field] !== undefined && (typeof face[field] !== "string" || face[field].length > limit)) {
           throw new TypeError(`Font face ${field} must be a CSS descriptor string`);
         }
       }
       return {
         url: new URL(face.url, baseUrl).href,
         weight: face.weight ?? "400",
-        style: face.style ?? "normal"
+        style: face.style ?? "normal",
+        unicodeRange: face.unicodeRange ?? "U+0-10FFFF"
       };
     })
   };
@@ -43,14 +44,15 @@ export async function loadFont(configuration: TerminalFont): Promise<LoadedFont>
   const generic = genericFamilies.has(family.toLowerCase());
   const cssFamily = generic ? family.toLowerCase() : JSON.stringify(family);
   if (generic && faces.length) throw new TypeError("A generic font family cannot have downloadable faces");
-  const sources: (TerminalFontFace | { local: string; weight?: string; style?: string })[] =
+  const sources: (TerminalFontFace | { local: string; weight?: string; style?: string; unicodeRange?: string })[] =
     faces.length ? faces : generic ? [] : [{ local: family }];
   const loaded: FontFace[] = [];
   for (const source of sources) {
     try {
       const face = new FontFace(family,
         "local" in source ? `local(${JSON.stringify(source.local)})` : `url(${JSON.stringify(source.url)})`,
-        { weight: source.weight ?? "400", style: source.style ?? "normal" });
+        { weight: source.weight ?? "400", style: source.style ?? "normal",
+          unicodeRange: source.unicodeRange ?? "U+0-10FFFF" });
       loaded.push(await face.load());
     } catch (error) {
       throw new Error(`Could not load terminal font "${family}" from ${"url" in source ? source.url : "local fonts"}`, { cause: error });

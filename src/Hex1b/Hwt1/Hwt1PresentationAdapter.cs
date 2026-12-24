@@ -24,7 +24,7 @@ namespace Hex1b;
 /// change without backward-compatibility or deprecation guarantees; its name and
 /// version field do not imply cross-release compatibility. This API is also experimental.
 /// The current client-requested profile uses 10x20 logical-pixel cells,
-/// 1..300 columns, and 1..100 rows. A directly attached
+/// 1..1024 columns, and 1..256 rows. A directly attached
 /// <see cref="Hmp1WorkloadAdapter"/> supplies authoritative geometry and primary
 /// ownership instead; producer dimensions are not clamped to this request profile.
 /// An HMP1-backed terminal must enable its own scrollback, for example with
@@ -84,6 +84,9 @@ public sealed class Hwt1PresentationAdapter :
     private readonly Hwt1RenderProjection _projection = new();
     private readonly object _projectionLock = new();
     internal const int MarkerPageSize = 2048;
+    // Together these stay within the cell budget of one frame.
+    internal const int MaxColumns = 1024;
+    internal const int MaxRows = 256;
     private readonly Queue<(byte[] Bytes, uint Revision)> _markerFrames = new();
     private readonly object _ackLock = new();
     private readonly CancellationTokenSource _disposedCancellation = new();
@@ -113,8 +116,8 @@ public sealed class Hwt1PresentationAdapter :
     private TimeSpan _acknowledgementTimeout = TimeSpan.FromMinutes(2);
 
     /// <summary>Creates an HWT1 presentation adapter with the initial grid dimensions.</summary>
-    /// <param name="width">Initial width, from 1 to 300 columns.</param>
-    /// <param name="height">Initial height, from 1 to 100 rows.</param>
+    /// <param name="width">Initial width, from 1 to 1024 columns.</param>
+    /// <param name="height">Initial height, from 1 to 256 rows.</param>
     /// <exception cref="ArgumentOutOfRangeException">A dimension is outside the draft profile's bounds.</exception>
     public Hwt1PresentationAdapter(int width = 80, int height = 24)
         : this(width, height, TimeProvider.System)
@@ -124,9 +127,9 @@ public sealed class Hwt1PresentationAdapter :
     internal Hwt1PresentationAdapter(int width, int height, TimeProvider timeProvider)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(width, 300);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(width, MaxColumns);
         ArgumentOutOfRangeException.ThrowIfLessThan(height, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(height, 100);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(height, MaxRows);
         _width = width;
         _height = height;
         _timeProvider = timeProvider;
@@ -432,7 +435,7 @@ public sealed class Hwt1PresentationAdapter :
 
     /// <summary>Processes one complete UTF-8 HWT1 client JSON message.</summary>
     /// <param name="utf8Json">An acknowledgement, resync, resize, requestPrimary, input, paste, key, mouse,
-    /// viewport, marker, selection, copy, or colorEncoding message, at most 64 KiB.</param>
+    /// viewport, marker, selection, find, copy, or colorEncoding message, at most 64 KiB.</param>
     /// <param name="cancellationToken">Cancels processing and workload input writes.</param>
     /// <returns>A task that completes when the message has been handled.</returns>
     /// <remarks>
@@ -509,8 +512,8 @@ public sealed class Hwt1PresentationAdapter :
                 InvalidatePresentation();
                 break;
             case "resize":
-                var columns = ReadBounded(command, "columns", 1, 300);
-                var rows = ReadBounded(command, "rows", 1, 100);
+                var columns = ReadBounded(command, "columns", 1, MaxColumns);
+                var rows = ReadBounded(command, "rows", 1, MaxRows);
                 if (IsReadOnly)
                     break;
                 if (_muxer is not null)
@@ -521,8 +524,8 @@ public sealed class Hwt1PresentationAdapter :
                     Resize(columns, rows);
                 break;
             case "requestPrimary":
-                var primaryColumns = ReadBounded(command, "columns", 1, 300);
-                var primaryRows = ReadBounded(command, "rows", 1, 100);
+                var primaryColumns = ReadBounded(command, "columns", 1, MaxColumns);
+                var primaryRows = ReadBounded(command, "rows", 1, MaxRows);
                 if (IsReadOnly)
                     break;
                 if (_muxer is not null)
@@ -560,6 +563,7 @@ public sealed class Hwt1PresentationAdapter :
                 break;
             case "viewport":
             case "selection":
+            case "find":
             case "copy":
             case "marker":
                 terminal.HandleBrowserHistoryMessage(_view, command);

@@ -127,7 +127,7 @@ async function drawFrame() {
   try {
     if (frame) links.prepare(cells, metadata);
     const linkSubmission = links.submission();
-    renderer.resize(metadata.columns, metadata.rows, viewport);
+    if (renderer.resize(metadata.columns, metadata.rows, viewport)) renderer.prepareGlyphs(cells);
     const blink = disconnected || Math.floor(performance.now() / 600) % 2 === 0;
     const result = renderer.render(cells, metadata, blink, linkSubmission.mask, palette);
     // This is bounded completion/backpressure, not GPU readback or a GPU timing measurement.

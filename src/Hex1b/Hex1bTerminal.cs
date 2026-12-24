@@ -4038,6 +4038,18 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             if (_disposed)
                 return false;
 
+            if (impacts is null && CanWritePlainText())
+            {
+                var plainLength = AnsiTokenizer.PlainAsciiLength(text, i);
+                if (plainLength > 0)
+                {
+                    if (!WritePlainText(text.AsSpan(i, plainLength)))
+                        return false;
+                    i += plainLength;
+                    continue;
+                }
+            }
+
             string grapheme;
             if (_graphemeClusterMode)
             {
@@ -5573,11 +5585,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     
     private long CaptureRowToScrollback(int row)
     {
-        var cells = new TerminalCell[_width];
-        for (int x = 0; x < _width; x++)
-        {
-            cells[x] = _screenBuffer[row, x];
-        }
+        var cells = _screenBuffer.Row(row).ToArray();
 
         var timestamp = _timeProvider.GetUtcNow();
         EnsureTextRows();

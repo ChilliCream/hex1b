@@ -63,6 +63,9 @@ public static class DisplayWidth
         if (grapheme.IsEmpty)
             return 0;
 
+        if (grapheme.Length == 1 && grapheme[0] is >= ' ' and <= '~')
+            return 1;
+
         // Most grapheme clusters display as a single unit.
         // Emoji sequences (ZWJ, skin tones, flags) typically display as 2 cells.
         // Combining sequences display as the width of their base character.

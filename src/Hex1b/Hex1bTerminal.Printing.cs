@@ -4,6 +4,48 @@ namespace Hex1b;
 
 public sealed partial class Hex1bTerminal
 {
+    private static readonly string[] s_asciiGraphemes =
+        [.. Enumerable.Range(0, 128).Select(value => ((char)value).ToString())];
+
+    private bool CanWritePlainText() =>
+        !_insertMode && !_pendingGraphemeCombine && _currentHyperlink is null &&
+        GetActiveCharset() != '0' && _sixelGraphicsState.ActivePlacements.Count == 0;
+
+    /// <summary>
+    /// Writes printable ASCII. The first and last cell of each row segment take the general path, which handles
+    /// wrapping and wide glyphs that the text cuts in half. The cells between them are plain overwrites.
+    /// </summary>
+    private bool WritePlainText(ReadOnlySpan<char> text)
+    {
+        while (!text.IsEmpty)
+        {
+            if (!WriteGrapheme(s_asciiGraphemes[text[0]], 1, impacts: null))
+                return false;
+            text = text[1..];
+            if (_pendingWrap)
+                continue;
+
+            var count = Math.Min(text.Length - 1, PrintRightMargin(_cursorY, _cursorX) - _cursorX);
+            if (count <= 0)
+                continue;
+            var row = _screenBuffer.Row(_cursorY);
+            var end = _cursorX + count;
+            if (row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
+                SetCell(_cursorY, end, TerminalCell.Empty);
+
+            var style = _lastPrintedCell;
+            for (var offset = 0; offset < count; offset++)
+            {
+                ref var cell = ref row[_cursorX + offset];
+                cell.TrackedHyperlink?.Release();
+                cell = style with { Character = s_asciiGraphemes[text[offset]], Sequence = ++_writeSequence };
+            }
+            _cursorX = end;
+            text = text[count..];
+        }
+        return true;
+    }
+
     private int PrintRightMargin(int row, int column) =>
         _declrmm && column >= _marginLeft && column <= _marginRight
             ? _marginRight : LineWidth(row) - 1;
@@ -142,8 +184,7 @@ public sealed partial class Hex1bTerminal
             _cursorX = rightMargin;
             _pendingWrap = true;
         }
-        _pendingGraphemeCombine = _graphemeClusterMode && grapheme.Length > 0 &&
-            grapheme.EnumerateRunes().Last().Value == 0x200D;
+        _pendingGraphemeCombine = _graphemeClusterMode && grapheme.EndsWith('\u200D');
         return true;
     }
 }

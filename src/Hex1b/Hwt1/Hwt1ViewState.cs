@@ -7,6 +7,7 @@ namespace Hex1b;
 internal sealed class Hwt1ViewState
 {
     internal const int MaxSelectionTextLength = 512 * 1024;
+    internal const int MaxFindTextLength = 1024;
     private long _generation;
     private long? _topRowId;
     private long _requestId;
@@ -28,6 +29,8 @@ internal sealed class Hwt1ViewState
     private Hwt1CopyState? _copy;
     private long _lastMarkerRequestId;
     private string? _viewportError;
+    private string? _findText;
+    private Hwt1FindState? _find;
     internal Dictionary<string, TerminalTextAnchor> CustomMarkers { get; } = new(StringComparer.Ordinal);
     internal Hwt1MarkerResult? MarkerResult { get; set; }
 
@@ -155,6 +158,17 @@ internal sealed class Hwt1ViewState
                 _cursorColumn = Math.Min(columnValue, buffer.RowWidth(selectedRow) - 1);
                 RememberResolvedExtent(buffer);
                 break;
+            case "find":
+                var text = command.GetProperty("text").GetString();
+                if (text is not { Length: > 0 and <= MaxFindTextLength })
+                    throw new InvalidDataException($"Find text must have 1..{MaxFindTextLength} UTF-16 units.");
+                var direction = command.GetProperty("direction").GetString();
+                if (direction is not ("next" or "previous"))
+                    throw new InvalidDataException("Unsupported find direction.");
+                _selectionRequestId = _requestId = requestId;
+                _viewportError = null;
+                Find(buffer, text, direction == "next");
+                break;
             case "copy":
                 if ((command.TryGetProperty("selectionRequestId", out var expectedSelection) &&
                      expectedSelection.GetInt64() != _selectionRequestId) ||
@@ -172,6 +186,49 @@ internal sealed class Hwt1ViewState
         }
     }
 
+    private void Find(TerminalTextBuffer buffer, string text, bool forward)
+    {
+        var matches = TerminalTextSearch.FindAll(buffer, text);
+        // A longer or shorter query keeps the match it already selected. The same query moves on.
+        var isSameQuery = text == _findText;
+        _findText = text;
+        var index = matches.Count - 1;
+        if (_status == "valid" && _resolvedStartId is long startId)
+        {
+            var current = new BufferPosition(buffer.FindRow(startId), _resolvedStartColumn);
+            index = forward
+                ? matches.FindIndex(match => isSameQuery ? match.Start > current : match.Start >= current)
+                : matches.FindLastIndex(match => match.Start < current);
+            if (index < 0)
+                index = forward && matches.Count > 0 ? 0 : matches.Count - 1;
+        }
+        else if (forward && matches.Count > 0)
+            index = 0;
+        _find = new(_requestId, index, matches.Count);
+        _copy = null;
+        if (index < 0)
+        {
+            _anchorId = _cursorId = _resolvedStartId = _resolvedEndId = null;
+            _resolvedRowIds = [];
+            _resolvedColumns = [];
+            _selectedText = null;
+            _status = "none";
+            return;
+        }
+        var (start, end) = matches[index];
+        _mode = "character";
+        _status = "valid";
+        (_anchorId, _anchorColumn) = (buffer.RowId(start.Row), start.Column);
+        (_cursorId, _cursorColumn) = (buffer.RowId(end.Row), end.Column);
+        RememberResolvedExtent(buffer);
+        var top = ResolveTop(buffer);
+        if (start.Row < top || end.Row >= top + buffer.Height)
+        {
+            top = Math.Clamp(start.Row - buffer.Height / 2, 0, buffer.HistoryCount);
+            _topRowId = top == buffer.HistoryCount ? null : buffer.RowId(top);
+        }
+    }
+
     internal Hwt1History Capture(TerminalTextBuffer buffer)
     {
         Synchronize(buffer);
@@ -184,7 +241,7 @@ internal sealed class Hwt1ViewState
             _copy = _copy with { Status = selection.Status, Text = null };
         return new(Format(buffer.Generation), buffer.Alternate ? "alternate" : "main",
             buffer.TotalRows, top, buffer.HistoryCount, _topRowId is null, ids, _requestId, selection, _copy)
-            { MarkerResult = MarkerResult, ViewportError = _viewportError };
+            { MarkerResult = MarkerResult, ViewportError = _viewportError, Find = _find };
     }
 
     private void Synchronize(TerminalTextBuffer buffer)

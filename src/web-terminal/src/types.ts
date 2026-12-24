@@ -28,14 +28,14 @@ export interface TerminalPeer {
   primaryId: string | null;
   isPrimary: boolean;
 }
-/** Font size is an integer from 8 to 32; fixed grids allow 1–300 columns and 1–100 rows. */
+/** Font size is an integer from 8 to 48; fixed grids allow 1–1024 columns and 1–256 rows. */
 export type TerminalSizing =
   | { mode: "auto"; fontSize?: number }
   | { mode: "fixed"; fontSize?: number; columns: number; rows: number };
 export type TerminalSizingState =
   | { mode: "auto"; fontSize: number }
   | { mode: "fixed"; fontSize: number; columns: number; rows: number };
-export interface TerminalFontFace { url: string; weight?: string; style?: string }
+export interface TerminalFontFace { url: string; weight?: string; style?: string; unicodeRange?: string }
 /** Without faces, a non-generic family must be installed locally in the worker's environment. */
 export interface TerminalFont { family: string; faces?: readonly TerminalFontFace[] }
 export type TerminalBuffer = "main" | "alternate";
@@ -66,6 +66,9 @@ export type TerminalSelection = (
   copying: boolean;
   copyError: string;
 };
+export type TerminalFindDirection = "next" | "previous";
+/** The selected match in reading order, starting at zero, or -1 when nothing matches. */
+export interface TerminalFindResult { readonly index: number; readonly count: number }
 export type TerminalStatusLevel = "info" | "ready" | "error";
 /** Native WebSocket close details, not an assertion that the terminal workload completed. */
 export interface TerminalCloseDetails {
@@ -380,6 +383,11 @@ export interface WebTerminalHandle {
   /** Repaint after changing host-owned painter state or embedding theme colors. */
   refreshScrollbar(): void;
   clearSelection(): void;
+  /**
+   * Selects the next or previous match of literal text in the screen and its history and scrolls to it, wrapping at
+   * the ends. Resolves undefined when a later search or a disconnect replaces this one.
+   */
+  findText(text: string, direction: TerminalFindDirection): Promise<TerminalFindResult | undefined>;
   refreshSelectionUI(): void;
   copySelection(options?: CopySelectionOptions): Promise<string>;
   paste(text: string): void;

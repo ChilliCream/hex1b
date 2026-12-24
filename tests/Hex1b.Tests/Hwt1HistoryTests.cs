@@ -10,6 +10,70 @@ namespace Hex1b.Tests;
 public class Hwt1HistoryTests
 {
     [TestMethod]
+    public async Task Find_StepsThroughHistoryAndWrappedRows_InReadingOrder()
+    {
+        await using var muxer = new Hmp1PresentationAdapter(20, 10);
+        await using var producer = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(new Hex1bAppWorkloadAdapter()).WithPresentation(muxer)
+            .WithDimensions(20, 10).WithScrollback(100).Build();
+        producer.ApplyTokens(AnsiTokenizer.Tokenize(
+            "first Zebra\r\n" + Lines(0, 30) + new string('x', 17) + "zebra\r\nlast zebra"));
+        await using var view = await muxer.CreateBrowserViewAsync();
+        await FrameAsync(view);
+
+        var steps = new List<string>();
+        var requestId = 0;
+        foreach (var (text, direction) in new[]
+                 {
+                     ("zeb", "next"), ("zebra", "next"), ("zebra", "next"), ("zebra", "next"), ("zebra", "next"),
+                     ("zebra", "previous"), ("missing", "next")
+                 })
+        {
+            await MessageAsync(view, new { type = "find", requestId = ++requestId, text, direction });
+            var history = (await FrameAsync(view)).GetProperty("history");
+            var find = history.GetProperty("find");
+            var selection = history.GetProperty("selection");
+            steps.Add($"{text} {direction}: {find.GetProperty("index")}/{find.GetProperty("count")} " +
+                $"'{selection.GetProperty("text")}' visible {selection.GetProperty("ranges").GetArrayLength()} rows");
+        }
+
+        Assert.AreEqual(
+            """
+            zeb next: 0/3 'Zeb' visible 1 rows
+            zebra next: 0/3 'Zebra' visible 1 rows
+            zebra next: 1/3 'zebra' visible 2 rows
+            zebra next: 2/3 'zebra' visible 1 rows
+            zebra next: 0/3 'Zebra' visible 1 rows
+            zebra previous: 2/3 'zebra' visible 1 rows
+            missing next: -1/0 '' visible 0 rows
+            """.ReplaceLineEndings("\n"),
+            string.Join('\n', steps));
+    }
+
+    [TestMethod]
+    public void PlainText_OverwritesHalfOfAWideGlyph_LikeSingleCharacters()
+    {
+        const string setup = "\x1b[1;1H\u754c\u754c\u754c\u754c\u754c\x1b[1;2H\x1b[31m";
+        using var batched = CreateTerminal();
+        using var single = CreateTerminal();
+        batched.ApplyTokens(AnsiTokenizer.Tokenize(setup + "abcde\x1b[0m"));
+        single.ApplyTokens(AnsiTokenizer.Tokenize(setup));
+        foreach (var character in "abcde")
+            single.ApplyTokens([new TextToken(character.ToString())]);
+
+        using var expected = single.CreateSnapshot();
+        using var actual = batched.CreateSnapshot();
+        for (var column = 0; column < 20; column++)
+        {
+            Assert.AreEqual(expected.GetCell(column, 0).Character, actual.GetCell(column, 0).Character);
+            Assert.AreEqual(expected.GetCell(column, 0).Foreground, actual.GetCell(column, 0).Foreground);
+        }
+
+        static Hex1bTerminal CreateTerminal() => Hex1bTerminal.CreateBuilder()
+            .WithWorkload(new Hex1bAppWorkloadAdapter()).WithHeadless().WithDimensions(20, 5).Build();
+    }
+
+    [TestMethod]
     public async Task Hyperlinks_HistoricalView_UsesProducerViewportAndClearsOnReturnToLive()
     {
         await using var muxer = new Hmp1PresentationAdapter(20, 10);

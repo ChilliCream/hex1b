@@ -35,6 +35,15 @@ public static class AnsiTokenizer
 
         while (i < text.Length)
         {
+            var plainLength = PlainAsciiLength(text, i);
+            if (plainLength > 0)
+            {
+                if (textStart < 0)
+                    textStart = i;
+                i += plainLength;
+                continue;
+            }
+
             // Check for OSC sequence (ESC ] or 0x9D)
             if (TryParseOscSequence(text, i, out var oscConsumed, out var oscCommand, out var oscParams, out var oscPayload, out var oscUseEscBackslash))
             {
@@ -1196,6 +1205,19 @@ public static class AnsiTokenizer
         // Extract the APC content (between APC header and ST)
         content = text.Substring(dataStart, dataEnd - dataStart);
         return true;
+    }
+
+    /// <summary>
+    /// Counts the printable ASCII characters at a position that are each a complete grapheme cluster.
+    /// The last one is left out when a non-ASCII character follows, because that character may combine with it.
+    /// </summary>
+    internal static int PlainAsciiLength(string text, int index)
+    {
+        var rest = text.AsSpan(index);
+        var length = rest.IndexOfAnyExceptInRange(' ', '~');
+        if (length < 0)
+            return rest.Length;
+        return length > 0 && rest[length] > '\x7f' ? length - 1 : length;
     }
 
     /// <summary>
