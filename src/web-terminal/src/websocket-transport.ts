@@ -1,3 +1,4 @@
+import { LIMITS } from "./protocol.js";
 import type { TerminalTransport, TerminalTransportConnection } from "./transport-types.js";
 
 const websocketUrls = new WeakMap<TerminalTransport, string>();
@@ -31,8 +32,8 @@ export function createWebSocketTransport(url: string | URL): TerminalTransport {
           resolve({
             send(control) {
               if (socket.readyState !== WebSocket.OPEN) throw new Error("Terminal WebSocket is not open");
-              if (socket.bufferedAmount + new TextEncoder().encode(control).byteLength > 1024 * 1024)
-                throw new Error("Terminal WebSocket control buffer exceeded 1 MiB");
+              if (socket.bufferedAmount > LIMITS.commandBytes)
+                throw new Error("Terminal WebSocket control buffer exceeded 8 MiB");
               socket.send(control);
             },
             dispose() {

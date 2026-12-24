@@ -103,7 +103,8 @@ export class TransportSession {
     if (this.#abort.signal.aborted) return Promise.reject(this.#abort.signal.reason);
     if (this.#closing) return Promise.reject(new DOMException("Terminal transport is closing", "AbortError"));
     const bytes = new TextEncoder().encode(control).byteLength;
-    if (this.#queue.length >= 256 || this.#bytes + bytes > 1024 * 1024) {
+    // The largest command must fit, and so must the acknowledgement that follows it.
+    if (this.#queue.length >= 256 || this.#bytes > LIMITS.commandBytes) {
       const error = new Error("Terminal transport control queue exceeded its bounded capacity");
       this.#fail(error);
       return Promise.reject(error);

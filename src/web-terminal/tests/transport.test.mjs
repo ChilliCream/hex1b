@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { LIMITS } from "../.build/protocol.js";
 import { WebTerminal } from "../.build/web-terminal.js";
 import { createWebSocketTransport } from "../.build/websocket-transport.js";
 import { browser, Element, frame, mounting, present } from "./fixtures/browser.mjs";
@@ -32,6 +33,25 @@ test("URL convenience and explicit WebSocket transport use the same worker confi
       "WebSocket data never bridges through the host");
     terminal.dispose();
   }
+});
+
+test("WebSocket transport sends the largest command and the control after it, then fails", async t => {
+  const sent = [];
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  globalThis.WebSocket = class extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    bufferedAmount = 0;
+    constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+    send(control) { sent.push(control.length); this.bufferedAmount += control.length; }
+    close() {}
+  };
+  const connection = await createWebSocketTransport("ws://example.test/").connect({ signal: new AbortController().signal });
+  connection.send("x".repeat(LIMITS.commandBytes));
+  connection.send("x");
+  assert.throws(() => connection.send("x"), /8 MiB/);
+  assert.deepEqual(sent, [LIMITS.commandBytes, 1]);
 });
 
 async function customView(t, options = {}, connect) {
