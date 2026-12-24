@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace Hex1b;
 
-internal sealed partial class NativeUnixPtyStartupInterop : IUnixPtyStartupInterop
+internal sealed partial class NativeUnixPtyStartupInterop(int cellPixelWidth = 0, int cellPixelHeight = 0) : IUnixPtyStartupInterop
 {
     public void ValidateLibrary()
     {
@@ -43,7 +43,7 @@ internal sealed partial class NativeUnixPtyStartupInterop : IUnixPtyStartupInter
         if (arguments.Length == 0)
         {
             result = StartShell(executable, workingDirectory, environment, width, height,
-                out master, out pid, out startup, out stage);
+                out master, out pid, out startup, out stage, width * cellPixelWidth, height * cellPixelHeight);
         }
         else
         {
@@ -51,7 +51,7 @@ internal sealed partial class NativeUnixPtyStartupInterop : IUnixPtyStartupInter
             argv[0] = executable;
             arguments.CopyTo(argv, 1);
             result = StartExec(executable, argv, arguments.Length + 1, workingDirectory, environment,
-                width, height, out master, out pid, out startup, out stage);
+                width, height, out master, out pid, out startup, out stage, width * cellPixelWidth, height * cellPixelHeight);
         }
 
         var error = Marshal.GetLastPInvokeError();
@@ -106,14 +106,16 @@ internal sealed partial class NativeUnixPtyStartupInterop : IUnixPtyStartupInter
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_forkpty_shell_env_start", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int StartShell(string executable, string workingDirectory,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPUTF8Str)] string[] environment,
-        int width, int height, out int masterFd, out int childPid, out int startupFd, out int stage);
+        int width, int height, out int masterFd, out int childPid, out int startupFd, out int stage,
+        int pixelWidth, int pixelHeight);
 
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_forkpty_exec_env_start", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int StartExec(string executable,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPUTF8Str)] string[] argv, int argc,
         string workingDirectory,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPUTF8Str)] string[] environment,
-        int width, int height, out int masterFd, out int childPid, out int startupFd, out int stage);
+        int width, int height, out int masterFd, out int childPid, out int startupFd, out int stage,
+        int pixelWidth, int pixelHeight);
 
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_poll_startup", SetLastError = true)]
     private static partial int PollStartup(int startupFd, int timeoutMilliseconds, ref UnixPtyStartupState state, out int stage);
