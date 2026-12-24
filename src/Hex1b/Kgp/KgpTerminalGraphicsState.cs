@@ -1162,9 +1162,13 @@ internal sealed class KgpTerminalGraphicsState
                     .HasValue)
                 .ToDictionary();
         }
-        var rowIndices = new Dictionary<long, int>(historyRows.Count);
-        for (var i = 0; i < historyRows.Count; i++)
-            rowIndices.Add(historyRows[i].RowId, i);
+        // Runs for every frame, so history without images must cost nothing.
+        var rowIndices = new Dictionary<long, int>();
+        if (active.HistoryPlacements.Count > 0)
+        {
+            for (var i = 0; i < historyRows.Count; i++)
+                rowIndices.Add(historyRows[i].RowId, i);
+        }
         var virtualOrigins = new Dictionary<long, (int Row, int Column)>();
         foreach (var (rowId, _) in active.HistoryPlacements)
         {

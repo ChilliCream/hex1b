@@ -1,3 +1,4 @@
+using System.Collections;
 using Hex1b.Reflow;
 
 namespace Hex1b;
@@ -13,8 +14,12 @@ namespace Hex1b;
 /// row enters the buffer, and <see cref="TrackedObject{T}.Release"/> when it is
 /// evicted or the buffer is cleared.
 /// </para>
+/// <para>
+/// As a list it shows the retained rows, oldest first, without copying them. A reader must hold the terminal lock
+/// for as long as it uses the list.
+/// </para>
 /// </remarks>
-internal sealed class ScrollbackBuffer
+internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
 {
     private readonly PackedScrollbackRow[] _rows;
     private readonly PackedScrollbackRow.Packer _packer = new();
@@ -164,6 +169,16 @@ internal sealed class ScrollbackBuffer
 
         return result;
     }
+
+    public ScrollbackEntry this[int index] => GetEntryAt(index);
+
+    public IEnumerator<ScrollbackEntry> GetEnumerator()
+    {
+        for (var index = 0; index < _count; index++)
+            yield return GetEntryAt(index);
+    }
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
     internal ScrollbackEntry GetEntryAt(int index)
     {

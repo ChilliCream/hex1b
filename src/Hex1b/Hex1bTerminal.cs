@@ -2266,9 +2266,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 }
             }
 
-            var allScrollbackEntries = textViewportTop is null && !_inAlternateScreen && _scrollbackBuffer is { } scrollback
-                ? scrollback.GetEntries(scrollback.Count)
-                : [];
+            var allScrollbackEntries = GetActiveHistoryRows();
             var selectedScrollbackEntries = !_inAlternateScreen && scrollbackLines > 0
                 ? _scrollbackBuffer?.GetEntries(scrollbackLines) ?? []
                 : [];
@@ -4600,11 +4598,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 {
                     _kgpGraphicsState.RemoveActiveRelativePlacementsByGraphId(
                         visibleRelativeKgpGraphIds);
-                    var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-                        ? []
-                        : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
                     _kgpGraphicsState.ClearActiveViewport(
-                        historyRows,
+                        GetActiveHistoryRows(),
                         Capabilities.CellPixelHeight);
                     // Sixel has no relative-placement graph concept, so ED
                     // (without scrollback) simply clears the active screen's
@@ -7549,11 +7544,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     return _kgpGraphicsState.ActivePlacements.ToList();
                 }
 
-                var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-                    ? []
-                    : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
                 return _kgpGraphicsState.CaptureActiveSnapshot(
-                    historyRows,
+                    GetActiveHistoryRows(),
                     selectedHistoryCount: 0,
                     _screenBuffer.Cells,
                     _width,
@@ -8462,7 +8454,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             new KgpTerminalGraphicsState.DeletionContext(
                 _cursorY,
                 _cursorX * (_screenBuffer.GetRendition(_cursorY) == LineRendition.SingleWidth ? 1 : 2),
-                GetKgpDeletionHistoryRows,
+                GetActiveHistoryRows,
                 _screenBuffer.Cells,
                 _width,
                 _height,
@@ -8578,19 +8570,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
     }
 
-    private IReadOnlyList<ScrollbackEntry> GetKgpDeletionHistoryRows()
-        => _inAlternateScreen || _scrollbackBuffer is null
-            ? []
-            : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
+    private IReadOnlyList<ScrollbackEntry> GetActiveHistoryRows()
+        => _inAlternateScreen || _scrollbackBuffer is null ? [] : _scrollbackBuffer;
 
     private HashSet<uint> CaptureVisibleKgpImageIdsUnsafe(
         int selectedHistoryCount)
     {
-        var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-            ? []
-            : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
         var snapshot = _kgpGraphicsState.CaptureActiveSnapshot(
-            historyRows,
+            GetActiveHistoryRows(),
             selectedHistoryCount,
             _screenBuffer.Cells,
             _width,
@@ -8619,11 +8606,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
     private IReadOnlyList<KgpPlacement> CaptureActiveKgpPlacementsForMutation()
     {
-        var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-            ? []
-            : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
         return _kgpGraphicsState.CaptureActiveSnapshot(
-            historyRows,
+            GetActiveHistoryRows(),
             selectedHistoryCount: 0,
             _screenBuffer.Cells,
             _width,
