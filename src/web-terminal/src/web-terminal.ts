@@ -461,10 +461,7 @@ export class WebTerminal implements WebTerminalHandle {
       void Promise.resolve(this.#transportFrame?.promise)
         .then(() => this.#transportSession?.send(message.control))
         .then(() => this.#post({ type: "transportSent" }))
-        .catch(error => {
-          if (!this.#disposed && !this.#transportSession?.closing)
-            this.#post({ type: "transportError", message: errorMessage(error) });
-        });
+        .catch(error => this.#transportFailed(error));
     } else if (message.type === "transportReceived") {
       this.#transportFrame?.resolve();
       this.#transportFrame = undefined;
@@ -652,7 +649,15 @@ export class WebTerminal implements WebTerminalHandle {
     if (!this.#connected || this.#disposed) throw new Error("Terminal view is not connected");
     if (this.#readOnly && ["input", "paste", "key", "mouse", "resize", "requestPrimary"].includes(command.type))
       throw new Error("Terminal view does not accept input");
-    this.#post({ type: "command", command });
+    // A custom transport lives in this page. The way through the worker and back can delay a key by a whole picture.
+    if (this.#transportSession)
+      void this.#transportSession.send(JSON.stringify(command)).catch(error => this.#transportFailed(error));
+    else this.#post({ type: "command", command });
+  }
+
+  #transportFailed(error: unknown): void {
+    if (!this.#disposed && !this.#transportSession?.closing)
+      this.#post({ type: "transportError", message: errorMessage(error) });
   }
 
   #inputCommand(command: InputCommand): void {

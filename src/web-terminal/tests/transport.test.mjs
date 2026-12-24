@@ -120,6 +120,20 @@ test("Custom live transport bridges controls and frames without a WebSocket; ACK
   await assert.rejects(live.context.onFrame(frame()), /disposed|closed|abort/i);
 });
 
+test("Custom live transport gets commands of the page in order, without the way through the worker", async t => {
+  const live = await customView(t);
+  await live.context.onFrame(frame({ title: "ready" }));
+  await live.worker.request("draw");
+  const terminal = await live.promise;
+  terminal.paste("one");
+  terminal.paste("two");
+  terminal.resync();
+  await live.waitControl("resync");
+  assert.deepEqual(live.commands.filter(command => command.type !== "ack"),
+    [{ type: "paste", text: "one" }, { type: "paste", text: "two" }, { type: "resync" }]);
+  assert.equal(live.worker.inputs.some(input => input.type === "command"), false);
+});
+
 test("Custom close reports no fabricated WebSocket status, including before mounting", async t => {
   const notices = [];
   const live = await customView(t, { onClose: details => notices.push(details) });
