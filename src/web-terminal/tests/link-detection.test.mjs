@@ -84,6 +84,21 @@ test("worker is lazy; advance rebases in-flight and cached matches without regex
   assert.equal(worker.messages.length, 0);
 });
 
+test("a wrapped link never keeps its old cells when a resize joins its rows", t => {
+  const state = setup(t);
+  const text = "    foo ";
+  const wrapped = { ...snapshot(text), columns: 4, rows: 2 };
+  wrapped.cells[3].attributes = 1024;
+  state.detector.update(wrapped);
+  state.worker().flush();
+  assert.deepEqual(state.last().links[0].activation.ranges, [{ row: 1, startColumn: 0, endColumn: 3 }]);
+  const seen = state.changes.length;
+  state.detector.update(snapshot(text, 2));
+  state.worker().flush();
+  assert.deepEqual(state.changes.slice(seen).flatMap(change => change.links).map(link => link.activation.ranges),
+    [[{ row: 0, startColumn: 4, endColumn: 7 }]]);
+});
+
 test("OSC occupancy blocks all detected candidates even unsafe schemes", t => {
   const state = setup(t);
   const source = snapshot();

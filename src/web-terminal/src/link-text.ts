@@ -28,7 +28,7 @@ export function extractLinkText(snapshot: LinkDetectionSnapshot, mode: TerminalL
     const boundaries = new Set<number>([text.length]);
     for (const segment of segmenter.segment(text)) boundaries.add(segment.index);
     result.push({ chunk, spans, unsafe, boundaries,
-      key: JSON.stringify([mode, firstRow, start, end, text]) });
+      key: JSON.stringify([mode, firstRow, columns, start, end, text]) });
     text = ""; spans = []; unsafe = new Set();
   };
   for (let row = 0; row < rows; row++) {

@@ -238,6 +238,31 @@ test("A frame with unchanged text keeps links and a started click without resolv
   assert.deepEqual(view.worker.commands.filter(command => command.type === "ack").map(command => command.revision), [1, 2]);
 });
 
+test("Output in another row keeps a link active and a started click alive", async t => {
+  const workers = browser(t);
+  const targets = [];
+  const view = await mounting(t, workers, {
+    actions: { inspect: linkAction((_, link) => targets.push([link.target, link.revision])) },
+    links: { detection: { rules: [{ id: "web", builtin: "url", action: "inspect" }] } }
+  });
+  const output = (revision, character) => {
+    const state = screen("https://example.test/one");
+    state.cells[2 * state.columns].text = character;
+    return { ...state, revision, full: true };
+  };
+  await view.worker.request("open");
+  await present(view, output(1, "a"));
+  await view.promise;
+  await linksPresented(view, workers, "https://example.test/one");
+
+  await present(view, output(2, "b"));
+  pointer(view, "pointerdown");
+  await present(view, output(3, "c"));
+  pointer(view, "pointerup");
+
+  assert.deepEqual(targets, [["https://example.test/one", 3]]);
+});
+
 test("Text that changes under a started click cancels it, for detected and OSC 8 links", async t => {
   const workers = browser(t);
   const targets = [];

@@ -18,11 +18,13 @@ export interface LinkDetectionSnapshot {
 }
 export interface DetectedLink {
   id: string;
+  /** Key of the text that holds the link. It stays the same while that text stays in place. */
+  chunk: string;
   action: TerminalLinkAction;
   activation: TerminalLinkActivation;
 }
 interface Work {
-  identity: number; revision: number; snapshot: LinkDetectionSnapshot;
+  revision: number; snapshot: LinkDetectionSnapshot;
   chunks: Map<TerminalLinkTextMode, MappedLinkChunk[]>;
 }
 interface Job { id: number; work: Work; rule: TerminalLinkRule; keys: Map<string, string> }
@@ -63,7 +65,6 @@ export class LinkDetection {
   #cache = new Map<string, LinkScanMatch[]>();
   #cacheSizes = new Map<string, number>();
   #cacheSize = 0;
-  #identity = 0;
   #jobId = 0;
   #revision = 0;
   #disposed = false;
@@ -88,10 +89,11 @@ export class LinkDetection {
     if (this.#disposed || snapshot.revision < this.#revision) return;
     this.#revision = snapshot.revision;
     this.#work = null;
-    this.#publish([]);
-    if (!this.#detection || this.#workerFailed) return;
-    const work: Work = { identity: ++this.#identity, revision: snapshot.revision,
-      snapshot, chunks: new Map() };
+    if (!this.#detection || this.#workerFailed) {
+      this.#publish([]);
+      return;
+    }
+    const work: Work = { revision: snapshot.revision, snapshot, chunks: new Map() };
     try {
       for (const rule of this.#detection.rules) {
         if (!rule.enabled || this.#disabled.has(rule.id)) continue;
@@ -99,9 +101,13 @@ export class LinkDetection {
         if (!work.chunks.has(mode)) work.chunks.set(mode, extractLinkText(snapshot, mode));
       }
     } catch (error) {
+      this.#publish([]);
       this.#error("limit", null, error);
       return;
     }
+    // Links in unchanged text stay active while the changed text is scanned.
+    const unchanged = new Set([...work.chunks.values()].flat().map(mapped => mapped.key));
+    this.#republish(this.#links.filter(link => unchanged.has(link.chunk)));
     this.#work = work;
     this.#pump();
   }
@@ -110,13 +116,11 @@ export class LinkDetection {
     if (this.#disposed || revision < this.#revision) return;
     this.#revision = revision;
     if (this.#work) this.#work.revision = revision;
-    this.#publish(this.#links.map(link => Object.freeze({ ...link,
-      activation: Object.freeze({ ...link.activation, revision }) })));
+    this.#republish(this.#links);
   }
 
   clear(): void {
     this.#terminate();
-    this.#identity++;
     this.#work = null;
     this.#cache.clear(); this.#cacheSizes.clear(); this.#cacheSize = 0;
     if (!this.#disposed) this.#publish([]);
@@ -126,6 +130,11 @@ export class LinkDetection {
     if (this.#disposed) return;
     this.clear();
     this.#disposed = true;
+  }
+
+  #republish(links: readonly DetectedLink[]): void {
+    this.#publish(links.map(link => Object.freeze({ ...link,
+      activation: Object.freeze({ ...link.activation, revision: this.#revision }) })));
   }
 
   #publish(links: readonly DetectedLink[]): void {
@@ -260,9 +269,8 @@ export class LinkDetection {
               ranges: Object.freeze(ranges.map(range => Object.freeze(range))),
               revision: work.revision, data: resolution.data,
             });
-            ruleLinks.push(Object.freeze({ id: JSON.stringify([work.identity, rule.id,
-              ranges[0].row, ranges[0].startColumn, candidate.index]),
-              action, activation }));
+            ruleLinks.push(Object.freeze({ id: JSON.stringify([rule.id, mapped.key, candidate.index, resolution.target]),
+              chunk: mapped.key, action, activation }));
             ruleRanges.push(...ranges);
           }
         }

@@ -200,7 +200,7 @@ export class WebTerminal implements WebTerminalHandle {
       onChange: (revision, links) => {
         if (this.#disposed || !this.#connected || revision !== this.#linkRevision) return;
         this.#detectedLinks = links;
-        // A frame that left the text alone reports the same links again; those stay active without a gap.
+        // Text that a frame left alone reports the same links again; those stay active without a gap.
         const presented = new Set(this.#presentedLinks.map(link => link.id));
         this.#replacePresentedLinks(links.filter(link => presented.has(link.id)));
         this.#requestLinkDecorations();
@@ -995,8 +995,6 @@ export class WebTerminal implements WebTerminalHandle {
 
   #acceptLinkSnapshot(snapshot: LinkDetectionSnapshot): void {
     this.#linkSnapshot = snapshot;
-    this.#detectedLinks = [];
-    this.#replacePresentedLinks([]);
     this.#pendingLinks = undefined;
     this.#linkDetector.update(snapshot);
     this.#mouse?.refresh();
