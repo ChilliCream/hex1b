@@ -220,14 +220,15 @@ public class LineRenditionStateTests
         terminal.ApplyTokens(AnsiTokenizer.Tokenize(
             "\x1b#6ABCD\x1b]8;;https://example.test/a\a\u754c\x1b]8;;\a\r\nROW1\r\nROW2\r\nROW3"));
         var link = terminal.GetScrollbackRows(1)[0].Cells[4].TrackedHyperlink!;
-        Assert.AreEqual(2, link.RefCount);
+        // History holds one reference for both cells of the glyph; a snapshot holds one for each cell.
+        Assert.AreEqual(1, link.RefCount);
         terminal.Resize(10, 3);
         using (var current = terminal.CreateSnapshot(1))
         {
             Assert.AreEqual(5, current.GetLogicalWidth(0));
             Assert.AreEqual("ABCD", current.GetLineTrimmed(0));
             Assert.AreEqual(TerminalCell.Empty.Character, current.GetCell(4, 0).Character);
-            Assert.AreEqual(2, link.RefCount);
+            Assert.AreEqual(1, link.RefCount);
         }
         using (var original = terminal.CreateSnapshot(1, ScrollbackWidth.Original, new TerminalCell("?", null, null)))
         {
@@ -236,9 +237,9 @@ public class LineRenditionStateTests
             Assert.AreEqual("\u754c", original.GetCell(4, 0).Character);
             Assert.AreEqual(10, original.GetLogicalWidth(1));
             Assert.AreEqual("?", original.GetCell(10, 1).Character);
-            Assert.AreEqual(4, link.RefCount);
+            Assert.AreEqual(3, link.RefCount);
         }
-        Assert.AreEqual(2, link.RefCount);
+        Assert.AreEqual(1, link.RefCount);
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[3J"));
         Assert.AreEqual(0, link.RefCount);
     }

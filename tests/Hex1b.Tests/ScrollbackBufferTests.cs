@@ -232,6 +232,60 @@ public class ScrollbackBufferTests
     }
 
     [TestMethod]
+    public void StoredRow_KeepsEveryValueOfItsCells()
+    {
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => { });
+        var written = new DateTimeOffset(2026, 1, 15, 10, 30, 0, TimeSpan.FromHours(1));
+        var red = Theming.Hex1bColor.FromStandard(1, 200, 0, 0);
+        TerminalCell[][] rows =
+        [
+            MakeRow("plain text"),
+            MakeRow(""),
+            [
+                new("a", red, null, CellAttributes.Bold, 5, written),
+                new("b", red, null, CellAttributes.Bold, 6, written),
+                new("c", Theming.Hex1bColor.FromRgb(200, 0, 0), null, CellAttributes.Bold, 7, written),
+                new("d", null, Theming.Hex1bColor.Default, CellAttributes.None, 7, written.AddTicks(1)),
+                new(" ", null, Theming.Hex1bColor.Black, CellAttributes.None, 3, written)
+            ],
+            [
+                new("\u754c", null, null, CellAttributes.None, 8, written, link),
+                new("", null, null, CellAttributes.None, 8, written, link),
+                new("e\u0301", null, null, CellAttributes.Underline, 9, written, null, red, UnderlineStyle.Curly),
+                new(" ", null, null, CellAttributes.SoftWrap, 9, written) { IsWideWrapPadding = true }
+            ]
+        ];
+        var buffer = CreateBuffer(rows.Length);
+
+        foreach (var row in rows)
+            buffer.Push(row, row.Length, written);
+
+        var stored = buffer.GetLines(rows.Length);
+        for (var row = 0; row < rows.Length; row++)
+        {
+            TestSeq.AreEqual(rows[row], stored[row].Cells);
+            var packed = buffer.GetEntryAt(row).Packed;
+            TestSeq.AreEqual(rows[row], Enumerable.Range(0, packed.Width).Select(packed.CellAt));
+        }
+        Assert.AreEqual(TimeSpan.FromHours(1), stored[2].Cells[0].WrittenAt.Offset);
+    }
+
+    [TestMethod]
+    public void StoredRow_HoldsItsHyperlinkUntilItLeaves()
+    {
+        var removed = false;
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => removed = true);
+        var buffer = CreateBuffer(1);
+        buffer.Push([new("a", null, null, TrackedHyperlink: link), new("b", null, null, TrackedHyperlink: link)], 2, default);
+
+        link.Release();
+        Assert.IsFalse(removed);
+        buffer.Push(MakeRow("next"), 10, default);
+
+        Assert.IsTrue(removed);
+    }
+
+    [TestMethod]
     public void Capacity_ReturnsConfiguredValue()
     {
         var buffer = CreateBuffer(42);

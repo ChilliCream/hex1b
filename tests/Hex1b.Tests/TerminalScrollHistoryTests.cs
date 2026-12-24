@@ -1,0 +1,50 @@
+using System.Text;
+using Hex1b.Tokens;
+
+namespace Hex1b.Tests;
+
+[TestClass]
+public class TerminalScrollHistoryTests
+{
+    private const int Width = 20;
+    private const int Height = 5;
+
+    // The screen only tracks which cells were written, so every way to change a row must reach history unchanged.
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    [DataRow(4)]
+    public async Task ScrolledRow_EqualsTheRowThatWasOnScreen(int seed)
+    {
+        string[] writes =
+        [
+            "ab", "a longer line of text", "\u754c", "\x1b[44m", "\x1b[31;1m", "\x1b[0m", "\x1b[K", "\x1b[2K", "\x1b[1K",
+            "\x1b[3;18Hx", "\x1b[1;1H", "\x1b[2;5H\x1b[3@", "\x1b[2P", "\x1b[4X", "\x1b[L", "\x1b[M", "\x1b#6", "\x1b#5",
+            "\x1b[2;4r\x1b[4;1H\n\x1b[r", "\x1bM", "\x1b[S", "\x1b[T", "\x1b]8;;https://example.test\alink\x1b]8;;\a",
+            "\x1b[?1049h alternate\x1b[?1049l", "\x1b[2J", "\t|", "\r"
+        ];
+        var random = new Random(seed);
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(new Hex1bAppWorkloadAdapter())
+            .WithHeadless().WithDimensions(Width, Height).WithScrollback(50).Build();
+
+        for (var step = 0; step < 500; step++)
+        {
+            var written = new StringBuilder();
+            for (var count = random.Next(4); count > 0; count--)
+                written.Append(writes[random.Next(writes.Length)]);
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize(written + $"\x1b[{Height};1H"));
+            var expected = ScreenRow(terminal, 0);
+
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize("\n"));
+
+            TestSeq.AreEqual(expected, terminal.GetScrollbackRows(1)[0].Cells);
+        }
+    }
+
+    private static TerminalCell[] ScreenRow(Hex1bTerminal terminal, int row)
+    {
+        var cells = terminal.GetScreenBufferSnapshot().Buffer;
+        return [.. Enumerable.Range(0, Width).Select(column => cells[row, column])];
+    }
+}

@@ -4,7 +4,7 @@ namespace Hex1b;
 
 public sealed partial class Hex1bTerminal
 {
-    private static readonly string[] s_asciiGraphemes =
+    internal static readonly string[] AsciiGraphemes =
         [.. Enumerable.Range(0, 128).Select(value => ((char)value).ToString())];
 
     private bool CanWritePlainText() =>
@@ -19,7 +19,7 @@ public sealed partial class Hex1bTerminal
     {
         while (!text.IsEmpty)
         {
-            if (!WriteGrapheme(s_asciiGraphemes[text[0]], 1, impacts: null))
+            if (!WriteGrapheme(AsciiGraphemes[text[0]], 1, impacts: null))
                 return false;
             text = text[1..];
             if (_pendingWrap)
@@ -28,8 +28,8 @@ public sealed partial class Hex1bTerminal
             var count = Math.Min(text.Length - 1, PrintRightMargin(_cursorY, _cursorX) - _cursorX);
             if (count <= 0)
                 continue;
-            var row = _screenBuffer.Row(_cursorY);
             var end = _cursorX + count;
+            var row = _screenBuffer.Row(_cursorY, end + 1);
             if (row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
                 SetCell(_cursorY, end, TerminalCell.Empty);
 
@@ -38,7 +38,7 @@ public sealed partial class Hex1bTerminal
             {
                 ref var cell = ref row[_cursorX + offset];
                 cell.TrackedHyperlink?.Release();
-                cell = style with { Character = s_asciiGraphemes[text[offset]], Sequence = ++_writeSequence };
+                cell = style with { Character = AsciiGraphemes[text[offset]], Sequence = ++_writeSequence };
             }
             _cursorX = end;
             text = text[count..];

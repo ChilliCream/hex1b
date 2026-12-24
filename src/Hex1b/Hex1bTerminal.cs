@@ -5587,15 +5587,16 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     
     private long CaptureRowToScrollback(int row)
     {
-        var cells = _screenBuffer.Row(row).ToArray();
-
+        var cells = _screenBuffer.WrittenCells(row, out var blank);
         var timestamp = _timeProvider.GetUtcNow();
         EnsureTextRows();
         var textRowId = _textScreenRowIds[row];
-        var push = _scrollbackBuffer!.PushWithIdentity(cells, _width, timestamp, _screenBuffer.GetRendition(row));
+        var push = _scrollbackBuffer!.PushWithIdentity(
+            cells, _width - cells.Length, blank, _width, timestamp, _screenBuffer.GetRendition(row));
         _textHistoryRowIds[push.RowId] = textRowId;
         RetainTextAnchorsInHistory(textRowId);
-        _scrollbackCallback?.Invoke(new ScrollbackRowEventArgs(this, cells, _width, timestamp));
+        _scrollbackCallback?.Invoke(
+            new ScrollbackRowEventArgs(this, _screenBuffer.Row(row).ToArray(), _width, timestamp));
         return push.RowId;
     }
 

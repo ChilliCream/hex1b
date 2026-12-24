@@ -73,17 +73,17 @@ public sealed partial class Hex1bTerminal
             (row, column) =>
             {
                 if (row >= historyCount)
-                    return _screenBuffer[row - historyCount, column];
-                var cells = _scrollbackBuffer!.GetEntryAt(row).Row.Cells;
-                return column < cells.Length ? cells[column] : TerminalCell.Empty;
+                    return _screenBuffer.Peek(row - historyCount, column);
+                var packed = _scrollbackBuffer!.GetEntryAt(row).Packed;
+                return column < packed.Width ? packed.CellAt(column) : TerminalCell.Empty;
             },
             row => row >= historyCount ? LineWidth(row - historyCount) :
-                Math.Max(1, _scrollbackBuffer!.GetEntryAt(row).Row.Cells.Length /
-                    (_scrollbackBuffer.GetEntryAt(row).Row.Rendition == LineRendition.SingleWidth ? 1 : 2)),
+                Math.Max(1, _scrollbackBuffer!.GetEntryAt(row).Packed.Width /
+                    (_scrollbackBuffer.GetEntryAt(row).Packed.Rendition == LineRendition.SingleWidth ? 1 : 2)),
             row => row >= historyCount ? _screenBuffer.GetRendition(row - historyCount) :
-                _scrollbackBuffer!.GetEntryAt(row).Row.Rendition,
-            row => row >= historyCount ? _screenBuffer[row - historyCount, _width - 1].IsSoftWrap :
-                _scrollbackBuffer!.GetEntryAt(row).Row.Cells[^1].IsSoftWrap,
+                _scrollbackBuffer!.GetEntryAt(row).Packed.Rendition,
+            row => row >= historyCount ? _screenBuffer.Peek(row - historyCount, _width - 1).IsSoftWrap :
+                _scrollbackBuffer!.GetEntryAt(row).Packed.IsSoftWrapped,
             _inAlternateScreen ? null : _scrollbackBuffer?.FirstRowContinues);
     }
 
