@@ -101,6 +101,9 @@ internal sealed class SixelScreenGraphicsState
     /// </summary>
     internal int ReconcileImages()
     {
+        if (Images.Count == 0)
+            return 0;
+
         var retained = new HashSet<byte[]>(SixelContentHashComparer.Instance);
         foreach (var placement in Placements)
             retained.Add(placement.Image.ContentHash);

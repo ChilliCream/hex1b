@@ -42,6 +42,24 @@ public class TerminalScrollHistoryTests
         }
     }
 
+    [TestMethod]
+    public async Task Scroll_WithoutImages_AllocatesOnlyTheHistoryRow()
+    {
+        const int lines = 1000;
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(new Hex1bAppWorkloadAdapter())
+            .WithPresentation(new Hmp1PresentationAdapter(Width, Height)).WithDimensions(Width, Height)
+            .WithScrollback(50).Build();
+        var output = AnsiTokenizer.Tokenize(string.Concat(Enumerable.Repeat("ab\r\n", lines)));
+        terminal.ApplyTokens(output);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        terminal.ApplyTokens(output);
+        var allocated = (GC.GetAllocatedBytesForCurrentThread() - before) / lines;
+
+        // The packed row takes about 370 bytes. Anything else that runs for each line adds at least 24.
+        Assert.IsLessThan(390L, allocated);
+    }
+
     private static TerminalCell[] ScreenRow(Hex1bTerminal terminal, int row)
     {
         var cells = terminal.GetScreenBufferSnapshot().Buffer;

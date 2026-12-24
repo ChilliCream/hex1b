@@ -153,7 +153,7 @@ public sealed class Hmp1PresentationAdapter : ITerminalLifecycleAwarePresentatio
     }
 
     /// <inheritdoc />
-    public TerminalCapabilities Capabilities => new()
+    public TerminalCapabilities Capabilities { get; } = new()
     {
         SupportsTrueColor = true,
         Supports256Colors = true,

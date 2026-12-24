@@ -1671,6 +1671,13 @@ internal sealed class KgpTerminalGraphicsState
             return;
         }
 
+        RemoveUnavailablePlacements(screen);
+        RebuildHistoryReferences(screen);
+        RebuildVirtualReferences(screen);
+    }
+
+    private static void RemoveUnavailablePlacements(ScreenState screen)
+    {
         // Deletion and quota policy live in the image store. If either removes
         // data, discard the now-invalid placement ownership and its descendants.
         // Virtual prototypes intentionally survive unavailable client data so
@@ -1696,8 +1703,6 @@ internal sealed class KgpTerminalGraphicsState
            screen,
            orphaned,
            reclaimSelectedImages: true);
-        RebuildHistoryReferences(screen);
-        RebuildVirtualReferences(screen);
     }
 
     private static bool HasMatchingImageGeneration(

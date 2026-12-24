@@ -107,13 +107,7 @@ public sealed partial class Hex1bTerminal
         if (expired.Count == 0)
             return;
 
-        _commandMarks.RemoveAll(mark =>
-        {
-            if (!expired.Contains(_commandAnchors[mark]))
-                return false;
-            _commandAnchors.Remove(mark);
-            return true;
-        });
+        RemoveCommandMarks(expired);
         foreach (var anchor in expired)
         {
             if (_customAnchorViews.Remove(anchor, out var view))
@@ -123,6 +117,15 @@ public sealed partial class Hex1bTerminal
         }
         ReleaseExpiredMarkerDetails();
     }
+
+    private void RemoveCommandMarks(HashSet<TerminalTextAnchor> expired)
+        => _commandMarks.RemoveAll(mark =>
+        {
+            if (!expired.Contains(_commandAnchors[mark]))
+                return false;
+            _commandAnchors.Remove(mark);
+            return true;
+        });
 
     private void ReleaseExpiredMarkerDetails()
     {
