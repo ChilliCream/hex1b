@@ -1558,12 +1558,13 @@ built-ins and custom rules:
 | `"viewport"` | Displayed text with soft wraps joined and hard breaks retained as `\n`. |
 
 An optional synchronous `resolve(match)` returns `null` to reject a match, or
-`{ target, action?, data? }` to transform its destination, override the action,
-and attach local data. Without a resolver, `target` is the recognized text.
+`{ target, length?, action?, data? }` to transform its destination, shorten the
+link, override the action, and attach local data. Without a resolver, `target` is the recognized text.
 `match` exposes matched `text`, UTF-16 `index`, `captures` (excluding the full
 match), named `groups`, and `chunk: { text, mode, start, end }`. Boundary values
 are `"complete"`, `"clipped"`, or `"unknown"`. The full regex match determines
-the highlight; a resolver cannot replace its range. Regexes scan all matches,
+the highlight, unless the resolver returns a `length`: then only that many UTF-16
+units from the start of the match belong to the link. Regexes scan all matches,
 with or without `g`, without changing the caller's `lastIndex`; sticky `y` is
 unsupported. Empty matches have no clickable cells.
 

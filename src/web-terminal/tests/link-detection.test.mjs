@@ -114,6 +114,28 @@ test("resolver rejection, overrides, frozen inputs and rule precedence", t => {
   assert.equal(Object.isFrozen(data), false);
 });
 
+test("a resolver shortens its link and leaves the other cells to later rules", t => {
+  const state = setup(t, [rule("word", { pattern: /foo\)/g, resolve: () => ({ target: "foo", length: 3 }) }),
+    rule("bracket", { pattern: /\)/g })]);
+  state.detector.update(snapshot(" foo) "));
+  state.worker().flush(); state.worker().flush();
+  assert.deepEqual(state.last().links.map(({ activation }) => [activation.ruleId, activation.text, activation.ranges]), [
+    ["word", "foo", [{ row: 0, startColumn: 1, endColumn: 4 }]],
+    ["bracket", ")", [{ row: 0, startColumn: 4, endColumn: 5 }]],
+  ]);
+});
+
+test("a resolver length outside its match disables the rule", t => {
+  for (const length of [0, -1, 1.5, 4, "3"]) {
+    const state = setup(t, [rule("bad", { resolve: () => ({ target: "foo", length }) })]);
+    state.detector.update(snapshot());
+    state.worker().flush();
+    assert.equal(state.errors[0]?.code, "resolver", String(length));
+    assert.equal(state.last().links.length, 0);
+    t.mock.restoreAll();
+  }
+});
+
 test("bad resolvers disable the entire rule until configuration replacement", t => {
   let calls = 0;
   const state = setup(t, [rule("bad", { resolve: () => { calls++; return Promise.resolve({ target: "bad" }); } }), rule("good")]);

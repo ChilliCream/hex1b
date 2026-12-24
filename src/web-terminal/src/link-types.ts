@@ -43,6 +43,8 @@ export interface TerminalLinkMatch {
 }
 export interface TerminalLinkResolution {
   readonly target: string;
+  /** UTF-16 units of the match, from its start, that belong to the link. Defaults to the whole match. */
+  readonly length?: number;
   readonly action?: TerminalLinkAction;
   readonly data?: unknown;
 }

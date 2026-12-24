@@ -1,7 +1,7 @@
 import type { HyperlinkRange, TerminalCell } from "./wire-types.js";
 import type { SelectionRange } from "./types.js";
 import type { TerminalLinkAction, TerminalLinkActivation, TerminalLinkDetectionError,
-  TerminalLinkOptions, TerminalLinkRule, TerminalLinkTextMode } from "./link-types.js";
+  TerminalLinkOptions, TerminalLinkResolution, TerminalLinkRule, TerminalLinkTextMode } from "./link-types.js";
 import { LINK_LIMITS, normalizeLinks, validateLinkAction } from "./link-options.js";
 import { extractLinkText, mapLinkRange } from "./link-text.js";
 import type { MappedLinkChunk } from "./link-text.js";
@@ -234,22 +234,27 @@ export class LinkDetection {
       try {
         for (const mapped of work.chunks.get(rule.text ?? "logicalLine") ?? []) {
           for (const candidate of this.#cache.get(this.#cacheKey(rule, mapped)) ?? []) {
-            const ranges = mapLinkRange(mapped, candidate.index, candidate.text.length);
-            if (!ranges || overlaps(ranges)) continue;
+            const matched = mapLinkRange(mapped, candidate.index, candidate.text.length);
+            if (!matched || overlaps(matched)) continue;
             const match = Object.freeze({ ...candidate, captures: Object.freeze([...candidate.captures]),
               groups: Object.freeze({ ...candidate.groups }), chunk: mapped.chunk });
-            const resolution = rule.resolve ? rule.resolve(match) : { target: candidate.text };
+            const resolution: TerminalLinkResolution | null = rule.resolve ? rule.resolve(match) : { target: candidate.text };
             if (this.#work !== work || this.#disposed) return;
             if (resolution === null) continue;
             if (typeof resolution !== "object" || resolution === undefined ||
                 "then" in resolution || typeof resolution.target !== "string") throw new TypeError("Resolver must return a synchronous link resolution or null");
+            const { length = candidate.text.length } = resolution;
+            if (!Number.isInteger(length) || length < 1 || length > candidate.text.length)
+              throw new TypeError("Resolver length must select 1 or more units of the match");
+            const ranges = mapLinkRange(mapped, candidate.index, length);
+            if (!ranges) continue;
             const action = resolution.action === undefined ? rule.action : resolution.action;
             validateLinkAction(action, this.#options.actions);
             if (links.length + ruleLinks.length >= LINK_LIMITS.matches) throw new RangeError("Resolved link limit exceeded");
             const activation: TerminalLinkActivation = Object.freeze({
               source: "detected", ruleId: rule.id,
               kind: rule.builtin ? (rule.builtin === "url" || rule.builtin === "uri" ? "uri" : "path") : rule.kind!,
-              text: candidate.text, target: resolution.target,
+              text: candidate.text.slice(0, length), target: resolution.target,
               ranges: Object.freeze(ranges.map(range => Object.freeze(range))),
               revision: work.revision, data: resolution.data,
             });
