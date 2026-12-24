@@ -326,6 +326,11 @@ interface WebTerminalCommonOptions extends InputPolicyOptions {
   onStats?: (stats: TerminalStats, text: string | undefined) => void;
   onViewportChange?: (viewport: TerminalViewport) => void;
   onSelectionChange?: (selection: TerminalSelection) => void;
+  /**
+   * Copies the text of each finished mouse selection to the clipboard and keeps the selection. Plain clicks,
+   * cancelled gestures and find matches do not copy. Failures reach onInputError. Defaults to false.
+   */
+  copyOnSelect?: boolean;
   onInputError?: (error: Error) => void;
   /** Must return undefined synchronously; async handlers cannot claim default UI ownership. */
   onSelectionUI?: (event: SelectionUIEvent) => undefined;

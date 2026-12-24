@@ -111,6 +111,8 @@ export class WebTerminal implements WebTerminalHandle {
   #inspectionError = "";
   #copySerial = 0;
   #copying = false;
+  #copyOnSelect: boolean;
+  #selectionToCopy = false;
   #policy: InputPolicy;
   #actions: Map<string, InputActionHandler>;
   #clipboardAction = false;
@@ -165,6 +167,9 @@ export class WebTerminal implements WebTerminalHandle {
     if (options.preserveOnDisconnect !== undefined && typeof options.preserveOnDisconnect !== "boolean")
       throw new TypeError("preserveOnDisconnect must be a boolean");
     this.#preserveOnDisconnect = options.preserveOnDisconnect ?? false;
+    if (options.copyOnSelect !== undefined && typeof options.copyOnSelect !== "boolean")
+      throw new TypeError("copyOnSelect must be a boolean");
+    this.#copyOnSelect = options.copyOnSelect ?? false;
     this.#renderer = normalizeRenderer(options.renderer);
     this.#colorMode = normalizeColorMode(options.colorMode);
     this.#palettes = {
@@ -361,13 +366,23 @@ export class WebTerminal implements WebTerminalHandle {
       lineRenditions: () => this.#lineRenditions,
       state: () => ({ historical: !this.viewport.following || this.viewport.pending, readOnly: this.#readOnly,
         selection: this.selection }),
-      begin: (point, selection) => inspect(() => this.#history.begin(point, selection)),
+      begin: (point, selection) => inspect(() => {
+        this.#supersedeSelectionCopy();
+        this.#history.begin(point, selection);
+      }),
       extend: point => inspect(() => this.#history.extend(point)),
       scroll: (delta, endpoint) => inspect(() => {
         this.#history.scroll(delta, endpoint);
         this.#scrollbarController?.activity();
       }),
-      end: cancelled => this.#history.endGesture(cancelled),
+      end: cancelled => {
+        if (cancelled) this.#selectionToCopy = false;
+        this.#history.endGesture(cancelled);
+      },
+      complete: () => {
+        this.#selectionToCopy = this.#copyOnSelect;
+        this.#copyFinishedSelection();
+      },
       resolve: input => this.#resolveInput(input),
       execute: (decision, input) => this.#executeInputAction(decision, input),
       hyperlink: point => this.#linkAt(point),
@@ -673,6 +688,26 @@ export class WebTerminal implements WebTerminalHandle {
     this.#scrollbarController?.refresh();
     this.#options.onViewportChange?.(viewport);
     this.#options.onSelectionChange?.(selection);
+    this.#copyFinishedSelection();
+  }
+
+  /** The producer resolves the text after the gesture ended, so the copy waits for the settled selection. */
+  #copyFinishedSelection(): void {
+    const { status, text } = this.selection;
+    if (!this.#selectionToCopy || status === "pending") return;
+    this.#selectionToCopy = false;
+    if (status !== "valid" || !text) return;
+    const copying = this.copySelection();
+    const serial = this.#copySerial;
+    copying.catch(error => { if (serial === this.#copySerial) this.#actionFailed(error); });
+  }
+
+  /** The next click of a multiple click replaces the selection, which is not a failure of the copy before it. */
+  #supersedeSelectionCopy(): void {
+    this.#selectionToCopy = false;
+    if (!this.#copyOnSelect || !this.#copying) return;
+    this.#copySerial++;
+    this.#copying = false;
   }
 
   scrollLines(delta: number): void { this.#history.scroll(delta); this.#scrollbarController?.activity(); }
