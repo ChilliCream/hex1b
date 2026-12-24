@@ -794,9 +794,10 @@ sanitized: escaped control characters are still input characters.
 ```
 
 `paste.text` is also UTF-8, but if the live terminal has bracketed-paste mode
-enabled, the server surrounds it with `ESC [ 200 ~` and `ESC [ 201 ~`.
-Otherwise it is passed through unchanged. The browser MUST NOT add those
-wrappers itself. HWT1 does not provide clipboard reads, clipboard writes, or
+enabled, the server surrounds it with `ESC [ 200 ~` and `ESC [ 201 ~`. The
+server replaces every control character except tab, line feed and carriage
+return with a space, because one of them could end the paste early. The browser
+MUST NOT add those wrappers itself. HWT1 does not provide clipboard reads, clipboard writes, or
 confirmation of workload consumption.
 
 ### 6.2. Keys

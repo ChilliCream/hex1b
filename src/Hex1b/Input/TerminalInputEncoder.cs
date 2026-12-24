@@ -105,7 +105,15 @@ internal static class TerminalInputEncoder
     }
 
     internal static string EncodePaste(string text, TerminalInputModes modes)
-        => modes.BracketedPaste ? "\x1b[200~" + text + "\x1b[201~" : text;
+    {
+        // Pasted text is data. A control character in it could end the paste early, so that the rest runs as typed input.
+        text = string.Create(text.Length, text, static (target, source) =>
+        {
+            for (var index = 0; index < source.Length; index++)
+                target[index] = char.IsControl(source[index]) && source[index] is not ('\t' or '\n' or '\r') ? ' ' : source[index];
+        });
+        return modes.BracketedPaste ? "\x1b[200~" + text + "\x1b[201~" : text;
+    }
 
     internal static TerminalMouseInput MouseInput(Hex1bMouseEvent input)
         => new(input.Button switch

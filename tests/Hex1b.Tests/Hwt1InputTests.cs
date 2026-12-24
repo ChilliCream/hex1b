@@ -126,6 +126,20 @@ public class Hwt1InputTests
     }
 
     [TestMethod]
+    [DataRow("a\x1b[201~\rb", "a [201~\rb")]
+    [DataRow("a\u0003b\u007fc\u009b201~", "a b c 201~")]
+    [DataRow("a\tb\nc\r\n", "a\tb\nc\r\n")]
+    public void EncodePaste_ControlCharacters_ReplacesAllButTabsAndLineBreaks(string text, string expected)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
+
+        Assert.AreEqual(expected, Hwt1Input.EncodePaste(text, terminal));
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?2004h"));
+        Assert.AreEqual("\x1b[200~" + expected + "\x1b[201~", Hwt1Input.EncodePaste(text, terminal));
+    }
+
+    [TestMethod]
     [DataRow("""{"key":"a","ctrl":1}""")]
     [DataRow("""{"key":"a","shift":"true"}""")]
     [DataRow("""{"key":"a","alt":null}""")]
