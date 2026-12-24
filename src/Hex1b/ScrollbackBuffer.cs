@@ -56,6 +56,11 @@ internal sealed class ScrollbackBuffer
     public int Count => _count;
 
     /// <summary>
+    /// Whether the last row that left the buffer soft-wraps into the first retained one, or null when unknown.
+    /// </summary>
+    internal bool? FirstRowContinues { get; set; } = false;
+
+    /// <summary>
     /// Adds a row to the buffer. If the buffer is full, the oldest row is evicted
     /// and its tracked object references are released.
     /// </summary>
@@ -81,6 +86,7 @@ internal sealed class ScrollbackBuffer
             evicted = _rows[_head];
             evictedRowId = _rowIds[_head];
             ReleaseTrackedObjects(evicted.Value);
+            FirstRowContinues = IsSoftWrapped(evicted.Value.Cells);
         }
         else
         {
@@ -169,6 +175,7 @@ internal sealed class ScrollbackBuffer
             return;
 
         int startIndex = _count == Capacity ? _head : 0;
+        FirstRowContinues = IsSoftWrapped(GetEntryAt(_count - 1).Row.Cells);
 
         for (int i = 0; i < _count; i++)
         {
@@ -204,6 +211,8 @@ internal sealed class ScrollbackBuffer
         _count = 0;
 
         var discarded = Math.Max(0, rows.Count - Capacity);
+        if (discarded > 0)
+            FirstRowContinues = IsSoftWrapped(rows[discarded - 1].Cells);
         for (var rowIndex = discarded; rowIndex < rows.Count; rowIndex++)
         {
             var row = rows[rowIndex];
@@ -227,6 +236,8 @@ internal sealed class ScrollbackBuffer
             GetEntries(_count),
             discarded);
     }
+
+    private static bool IsSoftWrapped(TerminalCell[] cells) => cells is [.., { IsSoftWrap: true }];
 
     private static void ReleaseTrackedObjects(ScrollbackRow row)
     {

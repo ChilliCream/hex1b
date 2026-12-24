@@ -11,7 +11,8 @@ function sameContent(cells: Cells, metadata: FrameMetadata, previousCells: Cells
   if (metadata.columns !== previous.columns || metadata.rows !== previous.rows) return false;
   const history = metadata.history, oldHistory = previous.history;
   if (!!history !== !!oldHistory || history?.generation !== oldHistory?.generation ||
-      history?.buffer !== oldHistory?.buffer || history?.rowIds.length !== oldHistory?.rowIds.length ||
+      history?.buffer !== oldHistory?.buffer || history?.topContinues !== oldHistory?.topContinues ||
+      history?.rowIds.length !== oldHistory?.rowIds.length ||
       history?.rowIds.some((id, index) => id !== oldHistory?.rowIds[index])) return false;
   if (metadata.hyperlinks.length !== previous.hyperlinks.length ||
       metadata.hyperlinks.some((range, index) => {
@@ -85,7 +86,7 @@ export class LinkPresentation {
     this.sent = current;
     const { cells, metadata } = current;
     return { revision: metadata.revision, columns: metadata.columns, rows: metadata.rows,
-      cells, hyperlinks: metadata.hyperlinks };
+      cells, hyperlinks: metadata.hyperlinks, topContinues: metadata.history?.topContinues ?? undefined };
   }
 
   accept(revision: number, generation: number, serial: number, ranges: readonly SelectionRange[], busy: boolean,

@@ -376,6 +376,7 @@ derived from this metadata, not an additional wire event.
 | `top`, `liveTop` | integers | Viewport top and current screen top in the virtual buffer. `liveTop = totalRows - rows`. |
 | `following` | boolean | Whether this view follows live output. If true, `top` equals `liveTop`. |
 | `rowIds` | array of decimal strings | One unique positive signed-64-bit identity per displayed row, ordered top to bottom. |
+| `topContinues` | boolean or null | Whether the row above the viewport soft-wraps into its top row. Null when the terminal cannot tell, for example because that row was not retained. |
 | `requestId` | integer | Last applied inspection request identifier. |
 | `selection` | object | Complete selection result, described below. |
 | `copy` | object or null | Most recent correlated copy result, or null. |

@@ -217,6 +217,21 @@ public class ScrollbackBufferTests
     }
 
     [TestMethod]
+    public void FirstRowContinues_FollowsTheLastRowThatLeft()
+    {
+        var buffer = CreateBuffer(1);
+        var wrapped = MakeRow("A");
+        wrapped[^1] = wrapped[^1] with { Attributes = CellAttributes.SoftWrap };
+
+        buffer.Push(wrapped, 10, DateTimeOffset.UtcNow);
+        Assert.IsFalse(buffer.FirstRowContinues);
+        buffer.Push(MakeRow("B"), 10, DateTimeOffset.UtcNow);
+        Assert.IsTrue(buffer.FirstRowContinues);
+        buffer.Clear();
+        Assert.IsFalse(buffer.FirstRowContinues);
+    }
+
+    [TestMethod]
     public void Capacity_ReturnsConfiguredValue()
     {
         var buffer = CreateBuffer(42);

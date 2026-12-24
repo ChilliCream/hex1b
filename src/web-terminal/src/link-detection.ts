@@ -13,6 +13,8 @@ export interface LinkDetectionSnapshot {
   revision: number; columns: number; rows: number;
   cells: readonly (TerminalCell | undefined)[];
   hyperlinks: readonly HyperlinkRange[];
+  /** Whether the row above soft-wraps into the first row. Undefined when unknown. */
+  topContinues?: boolean;
 }
 export interface DetectedLink {
   id: string;

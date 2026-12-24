@@ -67,6 +67,8 @@ export function validateHistory(history: unknown, columns: number, rows: number)
   array(history.rowIds, "viewport row ids", rows);
   if (history.rowIds.length !== rows || new Set(history.rowIds).size !== rows) throw new Error("Invalid viewport row ids");
   for (const id of history.rowIds) rowId(id, "viewport row id");
+  if (history.topContinues !== undefined && history.topContinues !== null && typeof history.topContinues !== "boolean")
+    throw new Error("Invalid top row continuation");
   const selection = history.selection;
   if (!isRecord(selection) || typeof selection.status !== "string" ||
       !["none", "valid", "invalidated"].includes(selection.status)) throw new Error("Invalid selection status");

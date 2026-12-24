@@ -56,12 +56,21 @@ test("Snapshots invalidate for text, width, hidden, soft-wrap, placeholder, dime
     assert.equal(links.submission().mask, undefined);
     assert.ok(links.present(nextCells, nextMetadata).linkSnapshot);
   }
-  for (const change of [{ generation: "2" }, { buffer: "alternate" }, { rowIds: ["2"] }]) {
+  for (const change of [{ generation: "2" }, { buffer: "alternate" }, { rowIds: ["2"] }, { topContinues: true }]) {
     const links = new LinkPresentation();
     links.configure(true, 1);
     const previous = { ...metadata, history: { generation: "1", buffer: "normal", rowIds: ["1"] } };
     links.present(cells, previous);
     assert.ok(links.present(cells, { ...previous, history: { ...previous.history, ...change } }).linkSnapshot);
+  }
+});
+
+test("Snapshots carry what the server knows about the row above the view", () => {
+  for (const [topContinues, expected] of [[true, true], [false, false], [null, undefined], [undefined, undefined]]) {
+    const links = new LinkPresentation();
+    links.configure(true, 1);
+    const history = { generation: "1", buffer: "main", rowIds: ["1"], topContinues };
+    assert.equal(links.present(cells, { ...metadata, history }).linkSnapshot.topContinues, expected);
   }
 });
 

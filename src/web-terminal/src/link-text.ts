@@ -16,7 +16,7 @@ const HIDDEN = 64;
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export function extractLinkText(snapshot: LinkDetectionSnapshot, mode: TerminalLinkTextMode): MappedLinkChunk[] {
-  const { columns, rows, cells } = snapshot;
+  const { columns, rows, cells, topContinues } = snapshot;
   if (!Number.isSafeInteger(columns) || !Number.isSafeInteger(rows) || columns < 1 || rows < 1 ||
       columns * rows > LINK_LIMITS.cells) throw new RangeError("Link grid exceeds cell limit");
   const result: MappedLinkChunk[] = [];
@@ -32,7 +32,11 @@ export function extractLinkText(snapshot: LinkDetectionSnapshot, mode: TerminalL
     text = ""; spans = []; unsafe = new Set();
   };
   for (let row = 0; row < rows; row++) {
-    if (text.length === 0) { firstRow = row; start = row === 0 ? "unknown" : wrapped(row - 1) ? "clipped" : "complete"; }
+    if (text.length === 0) {
+      firstRow = row;
+      const continues = row === 0 ? topContinues : wrapped(row - 1);
+      start = continues === undefined ? "unknown" : continues ? "clipped" : "complete";
+    }
     for (let col = 0; col < columns; col++) {
       const cell = cells[row * columns + col];
       const width = cell?.width ?? 1;

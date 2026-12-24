@@ -34,6 +34,15 @@ test("unknown first and cropped right edges reject incomplete candidates", () =>
   assert.equal(mapLinkRange(physical[1], 2, 2), null);
   assert.ok(mapLinkRange(physical[1], 1, 1));
 });
+test("a match in the first cell of the view needs a top row that starts its line", () => {
+  const first = topContinues => {
+    const [mapped] = extractLinkText({ ...snapshot(["abcd", "efgh"]), topContinues }, "logicalLine");
+    return [mapped.chunk.start, mapLinkRange(mapped, 0, 2)];
+  };
+  assert.deepEqual(first(false), ["complete", [{ row: 0, startColumn: 0, endColumn: 2 }]]);
+  assert.deepEqual(first(true), ["clipped", null]);
+  assert.deepEqual(first(undefined), ["unknown", null]);
+});
 test("only the final cell SoftWrap flag joins rows", () => {
   const source = snapshot([" abc", "def "]);
   source.cells[1].attributes = 1024;

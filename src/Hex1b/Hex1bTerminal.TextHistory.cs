@@ -83,7 +83,8 @@ public sealed partial class Hex1bTerminal
             row => row >= historyCount ? _screenBuffer.GetRendition(row - historyCount) :
                 _scrollbackBuffer!.GetEntryAt(row).Row.Rendition,
             row => row >= historyCount ? _screenBuffer[row - historyCount, _width - 1].IsSoftWrap :
-                _scrollbackBuffer!.GetEntryAt(row).Row.Cells[^1].IsSoftWrap);
+                _scrollbackBuffer!.GetEntryAt(row).Row.Cells[^1].IsSoftWrap,
+            _inAlternateScreen ? null : _scrollbackBuffer?.FirstRowContinues);
     }
 
     internal void HandleBrowserHistoryMessage(Hwt1ViewState view, JsonElement command)

@@ -1635,8 +1635,8 @@ payload size, not exact JavaScript heap bytes.
 The cell budget does not override the chunk budget: oversized logical-line or
 viewport chunks are rejected, not split into apparently complete targets.
 
-The first displayed row's start is treated as unknown, as are full right
-edges. A visible delimiter is required when a candidate would otherwise
+The first displayed row's start is unknown unless the server reports whether the
+row above wraps into it. Full right edges are always unknown. A visible delimiter is required when a candidate would otherwise
 depend on an uncertain edge. Budget diagnostics remain feature-local; a regex
 timeout disables its rule until `setLinks` reconfigures detection.
 

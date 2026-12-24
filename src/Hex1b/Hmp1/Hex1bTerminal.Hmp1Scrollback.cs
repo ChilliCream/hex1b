@@ -46,6 +46,8 @@ public sealed partial class Hex1bTerminal
         if (state is null || state.AvailableRows < 0 || _scrollbackBuffer is null)
             return;
         _scrollbackBuffer.Clear();
+        // The replay does not say how the row before its first one ended.
+        _scrollbackBuffer.FirstRowContinues = null;
         // History belongs to the main buffer, even when StateSync paints the alternate screen.
         for (var i = Math.Max(0, state.Rows.Count - _scrollbackBuffer.Capacity); i < state.Rows.Count; i++)
         {

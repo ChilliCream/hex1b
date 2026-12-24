@@ -51,6 +51,39 @@ public class Hwt1HistoryTests
     }
 
     [TestMethod]
+    public async Task TopRow_ReportsWhetherTheRowAboveWrapsIntoIt()
+    {
+        await using var muxer = new Hmp1PresentationAdapter(20, 10);
+        await using var producer = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(new Hex1bAppWorkloadAdapter()).WithPresentation(muxer)
+            .WithDimensions(20, 10).WithScrollback(12).Build();
+        await using var view = await muxer.CreateBrowserViewAsync();
+        var states = new List<string>();
+        async Task RecordAsync(string step, string output)
+        {
+            producer.ApplyTokens(AnsiTokenizer.Tokenize(output));
+            var history = (await FrameAsync(view)).GetProperty("history");
+            states.Add($"{step}: top {history.GetProperty("top")} {history.GetProperty("topContinues").GetRawText()}");
+        }
+
+        await RecordAsync("start", "first");
+        await RecordAsync("below a full line", "\r\n" + Lines(0, 9) + "last");
+        await RecordAsync("below a wrapped line", "\x1b[2J\x1b[H" + new string('x', 25) + "\r\n" + Lines(0, 8) + "last");
+        await RecordAsync("history cleared", "\x1b[3J");
+        await RecordAsync("alternate screen", "\x1b[?1049h");
+
+        Assert.AreEqual(
+            """
+            start: top 0 false
+            below a full line: top 1 false
+            below a wrapped line: top 2 true
+            history cleared: top 0 true
+            alternate screen: top 0 null
+            """.ReplaceLineEndings("\n"),
+            string.Join('\n', states));
+    }
+
+    [TestMethod]
     public void PlainText_OverwritesHalfOfAWideGlyph_LikeSingleCharacters()
     {
         const string setup = "\x1b[1;1H\u754c\u754c\u754c\u754c\u754c\x1b[1;2H\x1b[31m";

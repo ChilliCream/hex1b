@@ -24,7 +24,7 @@ export class HistoryState {
 
   get viewport(): HistoryViewport {
     if (!this.#history) return { available: false, following: true, pending: false };
-    const { selection, copy, markers, markerResult, markerPage, viewportError, find, ...viewport } = this.#history;
+    const { selection, copy, markers, markerResult, markerPage, viewportError, find, topContinues, ...viewport } = this.#history;
     return { ...viewport, rowIds: [...viewport.rowIds], available: true, revision: this.#revision,
       ...(viewportError && viewport.requestId >= this.#viewportRequest ? { navigationError: viewportError } : {}),
       pending: viewport.requestId < this.#viewportRequest };

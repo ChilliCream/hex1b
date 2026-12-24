@@ -241,7 +241,7 @@ internal sealed class Hwt1ViewState
             _copy = _copy with { Status = selection.Status, Text = null };
         return new(Format(buffer.Generation), buffer.Alternate ? "alternate" : "main",
             buffer.TotalRows, top, buffer.HistoryCount, _topRowId is null, ids, _requestId, selection, _copy)
-            { MarkerResult = MarkerResult, ViewportError = _viewportError, Find = _find };
+            { TopContinues = buffer.Continues(top), MarkerResult = MarkerResult, ViewportError = _viewportError, Find = _find };
     }
 
     private void Synchronize(TerminalTextBuffer buffer)
