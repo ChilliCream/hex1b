@@ -98,7 +98,7 @@ public class Hwt1ReadOnlyTests
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
             .WithPresentation(view).WithDimensions(20, 10).Build();
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            view.HandleMessageAsync(new byte[64 * 1024 + 1]));
+            view.HandleMessageAsync(new byte[8 * 1024 * 1024 + 1]));
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
             view.HandleMessageAsync("""{"type":"input","text":"blocked"}"""u8.ToArray(),
                 new CancellationToken(canceled: true)));

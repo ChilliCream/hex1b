@@ -6,7 +6,7 @@ import { validateProgramStatus } from "./program-status.js";
 
 // Binary validation is deliberately independent of the GPU and the transport.
 export const LIMITS = Object.freeze({
-  commandBytes: 64 * 1024,
+  commandBytes: 8 * 1024 * 1024,
   frameBytes: 96 * 1024 * 1024,
   metadataBytes: 8 * 1024 * 1024,
   titleUnits: 4096,
@@ -22,7 +22,7 @@ const utf8Encoder = new TextEncoder();
 
 export function assertCommandSize(command: unknown): void {
   if (utf8Encoder.encode(JSON.stringify(command)).byteLength > LIMITS.commandBytes)
-    throw new RangeError("Terminal input exceeds the 64 KiB message limit. Send a smaller amount of text.");
+    throw new RangeError("Terminal input exceeds the 8 MiB message limit. Send a smaller amount of text.");
 }
 
 function integer(value: unknown, name: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {

@@ -194,8 +194,10 @@ internal sealed class BrowserSession(WebSocket socket, TerminalView view, string
             ValueWebSocketReceiveResult result;
             do
             {
+                if (length == 8 * 1024 * 1024)
+                    throw new InvalidDataException("Input exceeds 8 MiB.");
                 if (length == buffer.Length)
-                    throw new InvalidDataException("Input exceeds 64 KiB.");
+                    Array.Resize(ref buffer, buffer.Length * 2);
                 result = await socket.ReceiveAsync(buffer.AsMemory(length), transportToken);
                 if (result.MessageType == WebSocketMessageType.Close)
                     return;

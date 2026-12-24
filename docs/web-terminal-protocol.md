@@ -768,7 +768,7 @@ a second frame before releasing the first is also fatal. There is no nack.
 
 ## 6. Client input messages
 
-All client messages are complete UTF-8 JSON objects of at most **65,536 bytes**,
+All client messages are complete UTF-8 JSON objects of at most **8,388,608 bytes**,
 including JSON syntax/escaping. There is no separate text-character limit.
 Required properties must have their specified types; null does not substitute
 for a required string. Unknown command types are rejected. Current handlers
@@ -1124,7 +1124,7 @@ decoder does not expand the public adapter's input or image limits.
 | Decoded images | 256 MiB incoming descriptors and 256 MiB complete retained texture set | Preflight the unique active set against 64 MiB before dense pixel allocation; evict inactive cache entries before allocating replacements. Active resources cannot be evicted to fit. |
 | Image key | Nonempty string, at most 1,024 JavaScript UTF-16 code units | Content-derived key. |
 | Warnings | Array of at most 256 strings | Diagnostic strings; no matching explicit count cap in projection. |
-| Client JSON message | Host assembles whole message | At most 64 KiB in adapter and sample host. |
+| Client JSON message | Host assembles whole message | At most 8 MiB in adapter and sample host. |
 | Selection text | Within the complete metadata limit | At most 524,288 UTF-16 code units; an oversized selection invalidates without returning partial text. |
 
 One MiB means 1,048,576 bytes; one KiB means 1,024 bytes.
@@ -1188,7 +1188,7 @@ not requirements for using the transport-independent library.
   A WebSocket message may be transport-fragmented, but HWT1 frames are not split
   across messages or concatenated inside one message.
 * The client sends one command object per **text WebSocket message**. The host
-  assembles text fragments up to 64 KiB and rejects binary client messages.
+  assembles text fragments up to 8 MiB and rejects binary client messages.
 * `/ws?instance={id}&name={displayName}` attaches a new view to an existing
   HTTP-created instance. The display name identifies an HMP1 peer; neither query
   parameter is an HWT1 handshake field.
@@ -1203,7 +1203,7 @@ not requirements for using the transport-independent library.
   to eight web views. Capacity and request-validation responses are HTTP host
   responses, not HWT1 errors.
 * HTTP request bodies are limited to 16 KiB and API responses use
-  `Cache-Control: no-store`. This HTTP-body limit is separate from the 64 KiB
+  `Cache-Control: no-store`. This HTTP-body limit is separate from the 8 MiB
   HWT1 WebSocket command limit.
 
 `Origin` checks and loopback restrictions are development containment, not an
