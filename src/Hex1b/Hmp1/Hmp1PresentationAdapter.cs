@@ -786,9 +786,14 @@ public sealed class Hmp1PresentationAdapter : ITerminalLifecycleAwarePresentatio
         {
             if (replayActivity is not null)
                 _outputProjection.Reset();
-            // Project once, even without clients. The producer still parses the
-            // original bytes and owns replies; viewers receive only rendering output.
-            var copy = _terminal is null ? data.ToArray() : _outputProjection.Process(data.Span);
+            // Project once. The producer still parses the original bytes and owns
+            // replies; viewers receive only rendering output. Without a raw client only
+            // the state advances, because one may attach at any byte and continue from it.
+            var copy = ReadOnlyMemory<byte>.Empty;
+            if (_sessions.Exists(static peer => peer.BrowserView is null))
+                copy = _terminal is null ? data.ToArray() : _outputProjection.Process(data.Span);
+            else if (_terminal is not null)
+                _outputProjection.Skip(data.Span);
             for (var i = _sessions.Count - 1; i >= 0; i--)
             {
                 var session = _sessions[i];
