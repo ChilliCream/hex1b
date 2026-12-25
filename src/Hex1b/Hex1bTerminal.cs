@@ -5095,20 +5095,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             return;
         }
 
-        var parts = parameters.Split(';');
-        for (int i = 0; i < parts.Length; i++)
+        var position = 0;
+        while (TryReadSgrPart(parameters, ref position, out var part))
         {
-            var part = parts[i];
-            
-            // Check for colon-separated sub-parameters (e.g., "4:3", "38:2:0:1:2:3")
-            if (part.Contains(':'))
+            if (!TryParseSgrNumber(part, out var code))
             {
-                ProcessSgrWithSubParams(part);
+                // Check for colon-separated sub-parameters (e.g., "4:3", "38:2:0:1:2:3").
+                // A part with a colon never parses as a number.
+                if (part.Contains(':'))
+                    ProcessSgrWithSubParams(part);
                 continue;
             }
-            
-            if (!int.TryParse(part, out var code))
-                continue;
 
             switch (code)
             {
@@ -5202,65 +5199,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     _currentBackground = BrightColorFromCode(code - 100);
                     break;
                 case 38:
-                    if (i + 2 < parts.Length && parts[i + 1] == "5")
-                    {
-                        if (int.TryParse(parts[i + 2], out var colorIndex))
-                        {
-                            _currentForeground = Color256FromIndex(colorIndex);
-                        }
-                        i += 2;
-                    }
-                    else if (i + 4 < parts.Length && parts[i + 1] == "2")
-                    {
-                        if (int.TryParse(parts[i + 2], out var r) &&
-                            int.TryParse(parts[i + 3], out var g) &&
-                            int.TryParse(parts[i + 4], out var b))
-                        {
-                            _currentForeground = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
-                        }
-                        i += 4;
-                    }
+                    if (TryReadSgrExtendedColor(parameters, ref position, out var foreground))
+                        _currentForeground = foreground;
                     break;
                 case 48:
-                    if (i + 2 < parts.Length && parts[i + 1] == "5")
-                    {
-                        if (int.TryParse(parts[i + 2], out var colorIndex))
-                        {
-                            _currentBackground = Color256FromIndex(colorIndex);
-                        }
-                        i += 2;
-                    }
-                    else if (i + 4 < parts.Length && parts[i + 1] == "2")
-                    {
-                        if (int.TryParse(parts[i + 2], out var r) &&
-                            int.TryParse(parts[i + 3], out var g) &&
-                            int.TryParse(parts[i + 4], out var b))
-                        {
-                            _currentBackground = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
-                        }
-                        i += 4;
-                    }
+                    if (TryReadSgrExtendedColor(parameters, ref position, out var background))
+                        _currentBackground = background;
                     break;
                 case 58:
                     // Underline color (semicolon syntax)
-                    if (i + 2 < parts.Length && parts[i + 1] == "5")
-                    {
-                        if (int.TryParse(parts[i + 2], out var colorIndex))
-                        {
-                            _currentUnderlineColor = Color256FromIndex(colorIndex);
-                        }
-                        i += 2; // 58;5;N
-                    }
-                    else if (i + 4 < parts.Length && parts[i + 1] == "2")
-                    {
-                        if (int.TryParse(parts[i + 2], out var r) &&
-                            int.TryParse(parts[i + 3], out var g) &&
-                            int.TryParse(parts[i + 4], out var b))
-                        {
-                            _currentUnderlineColor = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
-                        }
-                        i += 4; // 58;2;R;G;B
-                    }
+                    if (TryReadSgrExtendedColor(parameters, ref position, out var underlineColor))
+                        _currentUnderlineColor = underlineColor;
                     break;
                 case 59: // Default underline color
                     _currentUnderlineColor = null;
@@ -5268,22 +5217,112 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             }
         }
     }
-    
+
+    /// <summary>
+    /// Reads the part at <paramref name="position"/> and moves the position past its semicolon.
+    /// The parts are those of <c>Split(';')</c>, so empty parts count, also a trailing one.
+    /// </summary>
+    private static bool TryReadSgrPart(string parameters, ref int position, out ReadOnlySpan<char> part)
+    {
+        if (position > parameters.Length)
+        {
+            part = default;
+            return false;
+        }
+
+        var end = position;
+        while (end < parameters.Length && parameters[end] != ';')
+            end++;
+
+        part = parameters.AsSpan(position, end - position);
+        position = end + 1;
+        return true;
+    }
+
+    /// <summary>
+    /// Parses a number with the result of <c>int.TryParse</c>, which also accepts signs and
+    /// surrounding whitespace. Plain digits skip its culture lookup.
+    /// </summary>
+    private static bool TryParseSgrNumber(ReadOnlySpan<char> text, out int value)
+    {
+        // Nine digits cannot overflow.
+        if (text.Length is 0 or > 9)
+            return int.TryParse(text, out value);
+
+        var number = 0;
+        foreach (var ch in text)
+        {
+            if (!char.IsAsciiDigit(ch))
+                return int.TryParse(text, out value);
+            number = number * 10 + (ch - '0');
+        }
+
+        value = number;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the parts that follow code 38, 48 or 58: <c>5;N</c> or <c>2;R;G;B</c>.
+    /// Complete color parts are consumed even if a number is invalid. Otherwise the position
+    /// stays, and the parts count as codes of their own.
+    /// </summary>
+    private static bool TryReadSgrExtendedColor(string parameters, ref int position, out Hex1bColor color)
+    {
+        color = default;
+        var next = position;
+        if (!TryReadSgrPart(parameters, ref next, out var colorType))
+            return false;
+
+        if (colorType is "5")
+        {
+            if (!TryReadSgrPart(parameters, ref next, out var indexPart))
+                return false;
+
+            position = next;
+            if (!TryParseSgrNumber(indexPart, out var colorIndex))
+                return false;
+
+            color = Color256FromIndex(colorIndex);
+            return true;
+        }
+
+        if (colorType is "2")
+        {
+            if (!TryReadSgrPart(parameters, ref next, out var redPart) ||
+                !TryReadSgrPart(parameters, ref next, out var greenPart) ||
+                !TryReadSgrPart(parameters, ref next, out var bluePart))
+                return false;
+
+            position = next;
+            if (!TryParseSgrNumber(redPart, out var r) ||
+                !TryParseSgrNumber(greenPart, out var g) ||
+                !TryParseSgrNumber(bluePart, out var b))
+                return false;
+
+            color = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Processes an SGR parameter that contains colon-separated sub-parameters.
     /// Examples: "4:3" (curly underline), "38:2:0:1:2:3" (RGB fg with colorspace),
     /// "48:2::1:2:3" (RGB bg, empty colorspace), "58:2:1:2:3" (underline color).
     /// </summary>
-    private void ProcessSgrWithSubParams(string part)
+    private void ProcessSgrWithSubParams(ReadOnlySpan<char> part)
     {
-        var subs = part.Split(':');
-        if (subs.Length < 1 || !int.TryParse(subs[0], out var code))
+        // At most six sub-parameters are read. The seventh range takes all that follow.
+        Span<Range> subs = stackalloc Range[7];
+        subs = subs[..part.Split(subs, ':')];
+        if (subs.Length < 1 || !TryParseSgrNumber(part[subs[0]], out var code))
             return;
         
         switch (code)
         {
             case 4: // Underline with style sub-parameter
-                if (subs.Length >= 2 && int.TryParse(subs[1], out var underlineStyle))
+                if (subs.Length >= 2 && TryParseSgrNumber(part[subs[1]], out var underlineStyle))
                 {
                     if (underlineStyle == 0)
                     {
@@ -5309,7 +5348,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             case 38: // Foreground extended color (colon syntax)
             case 48: // Background extended color (colon syntax)
             case 58: // Underline color (colon syntax)
-                ProcessExtendedColorColon(code, subs);
+                ProcessExtendedColorColon(code, part, subs);
                 break;
         }
     }
@@ -5318,18 +5357,18 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// Processes extended color with colon sub-parameters.
     /// Formats: code:2:colorspace:R:G:B or code:2::R:G:B or code:2:R:G:B or code:5:N
     /// </summary>
-    private void ProcessExtendedColorColon(int code, string[] subs)
+    private void ProcessExtendedColorColon(int code, ReadOnlySpan<char> part, ReadOnlySpan<Range> subs)
     {
         if (subs.Length < 2)
             return;
-            
-        if (!int.TryParse(subs[1], out var colorType))
+
+        if (!TryParseSgrNumber(part[subs[1]], out var colorType))
             return;
             
         if (colorType == 5 && subs.Length >= 3)
         {
             // 256-color: code:5:N
-            if (int.TryParse(subs[2], out var idx))
+            if (TryParseSgrNumber(part[subs[2]], out var idx))
             {
                 var color = Color256FromIndex(idx);
                 ApplyExtendedColor(code, color);
@@ -5341,17 +5380,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             // Try to find R,G,B — they're the last 3 numeric values
             int r, g, b;
             if (subs.Length >= 6 && 
-                int.TryParse(subs[3], out r) && 
-                int.TryParse(subs[4], out g) && 
-                int.TryParse(subs[5], out b))
+                TryParseSgrNumber(part[subs[3]], out r) &&
+                TryParseSgrNumber(part[subs[4]], out g) &&
+                TryParseSgrNumber(part[subs[5]], out b))
             {
                 // code:2:colorspace:R:G:B (6 sub-params)
                 ApplyExtendedColor(code, Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b));
             }
             else if (subs.Length >= 5 && 
-                     int.TryParse(subs[2], out r) && 
-                     int.TryParse(subs[3], out g) && 
-                     int.TryParse(subs[4], out b))
+                     TryParseSgrNumber(part[subs[2]], out r) &&
+                     TryParseSgrNumber(part[subs[3]], out g) &&
+                     TryParseSgrNumber(part[subs[4]], out b))
             {
                 // code:2:R:G:B (5 sub-params, no colorspace)
                 ApplyExtendedColor(code, Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b));

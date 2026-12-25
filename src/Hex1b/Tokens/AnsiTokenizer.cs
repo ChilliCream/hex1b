@@ -326,15 +326,18 @@ public static class AnsiTokenizer
 
         var command = text[end];
         var paramStart = start + 2 + (isPrivateMode ? 1 : 0);
+        if (command == 'm')
+        {
+            // SGR - Select Graphic Rendition. Programs repeat a small set of codes,
+            // so look for an existing token before creating the parameter string.
+            tokens.Add(AnsiTokenCache.GetSgrToken(text.AsSpan(paramStart, end - paramStart)));
+            return end + 1;
+        }
+
         var parameters = text[paramStart..end];
 
         switch (command)
         {
-            case 'm':
-                // SGR - Select Graphic Rendition
-                tokens.Add(new SgrToken(parameters));
-                break;
-
             case 'H':
             case 'f':
                 // Cursor position (CUP/HVP)

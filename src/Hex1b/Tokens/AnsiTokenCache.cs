@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Hex1b.Tokens;
@@ -26,6 +28,11 @@ namespace Hex1b.Tokens;
 /// Per-thread state (<see cref="ThreadStaticAttribute">thread-static</see>) avoids
 /// lock contention when multiple Hex1bApp instances render concurrently in tests.
 /// </para>
+/// <para>
+/// Parsed SGR codes use a separate fixed table that all threads share without a
+/// lock, because terminal output moves between thread-pool threads and may contain
+/// any number of different codes.
+/// </para>
 /// </remarks>
 internal static class AnsiTokenCache
 {
@@ -37,6 +44,20 @@ internal static class AnsiTokenCache
 
     private const int MaxSgrCache = 4096;
     private const int MaxTextCache = 2048;
+
+    private const int ParsedSgrSlotBits = 10;
+    // Fits the longest common code: attributes plus an RGB foreground and background.
+    private const int MaxParsedSgrLength = 40;
+
+    private static readonly ParsedSgrSlot[] s_parsedSgrSlots = new ParsedSgrSlot[1 << ParsedSgrSlotBits];
+
+    // Threads race on both fields. Tokens are immutable and checked against the input,
+    // so a lost or stale write costs at most one more allocation.
+    private struct ParsedSgrSlot
+    {
+        public SgrToken? Token;
+        public ulong LastMissHash;
+    }
 
     private readonly struct SgrEntry
     {
@@ -83,6 +104,57 @@ internal static class AnsiTokenCache
         if (cache.Count < MaxSgrCache)
             cache[hash] = new SgrEntry(parameters, token);
         return token;
+    }
+
+    /// <summary>
+    /// Returns an <see cref="SgrToken"/> for parameters parsed from terminal output.
+    /// A cache hit allocates nothing.
+    /// </summary>
+    /// <remarks>
+    /// Each code has one possible slot. A code replaces the token in its slot only when
+    /// it misses there twice in a row, so a stream of codes that never repeat keeps no
+    /// tokens alive and does not push out the codes that do.
+    /// </remarks>
+    public static SgrToken GetSgrToken(ReadOnlySpan<char> parameters)
+    {
+        if (parameters.IsEmpty)
+            return SgrToken.Reset;
+
+        if (parameters.Length > MaxParsedSgrLength)
+            return new SgrToken(parameters.ToString());
+
+        var hash = HashChars(parameters);
+        ref var slot = ref s_parsedSgrSlots[(int)(hash >> (64 - ParsedSgrSlotBits))];
+        var cached = slot.Token;
+        if (cached is not null && parameters.SequenceEqual(cached.Parameters))
+            return cached;
+
+        var token = new SgrToken(parameters.ToString());
+        if (slot.LastMissHash == hash)
+            slot.Token = token;
+        else
+            slot.LastMissHash = hash;
+        return token;
+    }
+
+    // Multiplicative hash over four chars at a time. The input chooses which codes share
+    // a slot, but a shared slot only costs the allocation that a miss needs anyway.
+    private static ulong HashChars(ReadOnlySpan<char> text)
+    {
+        const ulong multiplier = 0x9E3779B97F4A7C15UL;
+        var hash = 0UL;
+        while (text.Length >= 4)
+        {
+            var block = MemoryMarshal.Read<ulong>(MemoryMarshal.AsBytes(text));
+            hash = (BitOperations.RotateLeft(hash, 5) ^ block) * multiplier;
+            text = text[4..];
+        }
+
+        foreach (var ch in text)
+            hash = (BitOperations.RotateLeft(hash, 5) ^ ch) * multiplier;
+
+        // The slot comes from the high bits, which this lets every char reach.
+        return (hash ^ (hash >> 32)) * multiplier;
     }
 
     /// <summary>
