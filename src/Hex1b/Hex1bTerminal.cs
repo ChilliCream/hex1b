@@ -4183,6 +4183,16 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             if (!WriteGrapheme(grapheme, graphemeWidth, impacts))
                 return false;
             i += grapheme.Length;
+
+            // Borders and bars repeat one character. A copy that is followed by another copy cannot
+            // combine with what comes next, so it is the same grapheme again.
+            while (graphemeWidth == 1 && grapheme.Length == 1 && i + 1 < text.Length &&
+                   text[i] == text[i - 1] && text[i + 1] == text[i])
+            {
+                if (!WriteGrapheme(grapheme, graphemeWidth, impacts))
+                    return false;
+                i++;
+            }
         }
 
         return true;
