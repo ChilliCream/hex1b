@@ -250,7 +250,7 @@ public class SixelHardeningFuzzTests
 
         internal void Add(DcsByteStreamBatch batch)
         {
-            Text.AddRange(batch.TextBytes.Span);
+            Text.AddRange(batch.TextBytes);
             Frames.AddRange(batch.Frames.Select(item => item.Frame));
         }
     }

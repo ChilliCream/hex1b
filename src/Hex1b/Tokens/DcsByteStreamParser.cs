@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Security.Cryptography;
 using Hex1b.Sixel;
 
@@ -84,7 +83,10 @@ internal sealed class DcsByteStreamParser
             return DcsByteStreamBatch.Empty;
         }
 
-        var text = new ArrayBufferWriter<byte>(Math.Min(data.Length, 256));
+        // Contiguous text is returned as a slice of the input. The buffer is only
+        // needed to join text that a frame or a held ESC separates.
+        ReadOnlySpan<byte> text = default;
+        byte[]? buffer = null;
         List<DcsFrameBoundary>? frames = null;
 
         for (var index = 0; index < data.Length; index++)
@@ -97,11 +99,15 @@ internal sealed class DcsByteStreamParser
                 switch (_state)
                 {
                     case ParserState.Ground:
-                        if (_utf8ContinuationBytesRemaining > 0 &&
-                            value is >= 0x80 and <= 0xbf)
+                        var textLength = ScanGroundText(data[index..]);
+                        if (textLength > 0)
                         {
-                            WriteByte(text, value);
-                            _utf8ContinuationBytesRemaining--;
+                            text = AppendText(
+                                text,
+                                data.Slice(index, textLength),
+                                data.Length - index,
+                                ref buffer);
+                            index += textLength - 1;
                         }
                         else if (value == 0x1b)
                         {
@@ -113,11 +119,6 @@ internal sealed class DcsByteStreamParser
                             _utf8ContinuationBytesRemaining = 0;
                             StartDcs();
                         }
-                        else
-                        {
-                            _utf8ContinuationBytesRemaining = GetUtf8ContinuationByteCount(value);
-                            WriteByte(text, value);
-                        }
                         break;
 
                     case ParserState.GroundEscape:
@@ -127,7 +128,8 @@ internal sealed class DcsByteStreamParser
                         }
                         else
                         {
-                            WriteByte(text, 0x1b);
+                            // Only an ESC held from the previous chunk gets here, so there is no text yet.
+                            text = "\x1b"u8;
                             _state = ParserState.Ground;
                             reprocess = true;
                         }
@@ -137,7 +139,7 @@ internal sealed class DcsByteStreamParser
                         if (value == (byte)'\\')
                         {
                             AddFrame(
-                                text.WrittenCount,
+                                text.Length,
                                 CompleteFrame(DcsSequenceStatus.Complete),
                                 ref frames);
                         }
@@ -156,14 +158,14 @@ internal sealed class DcsByteStreamParser
                         if (value is 0x18 or 0x1a)
                         {
                             AddFrame(
-                                text.WrittenCount,
+                                text.Length,
                                 CompleteFrame(DcsSequenceStatus.Cancelled),
                                 ref frames);
                         }
                         else if (value == 0x9c)
                         {
                             AddFrame(
-                                text.WrittenCount,
+                                text.Length,
                                 CompleteFrame(DcsSequenceStatus.Complete),
                                 ref frames);
                         }
@@ -190,7 +192,7 @@ internal sealed class DcsByteStreamParser
         }
 
         return new DcsByteStreamBatch(
-            text.WrittenMemory.ToArray(),
+            text,
             frames ?? (IReadOnlyList<DcsFrameBoundary>)Array.Empty<DcsFrameBoundary>());
     }
 
@@ -217,7 +219,7 @@ internal sealed class DcsByteStreamParser
 
         var frame = CompleteFrame(DcsSequenceStatus.Unterminated);
         return new DcsByteStreamBatch(
-            ReadOnlyMemory<byte>.Empty,
+            ReadOnlySpan<byte>.Empty,
             new[] { new DcsFrameBoundary(0, frame) });
     }
 
@@ -534,10 +536,77 @@ internal sealed class DcsByteStreamParser
         frames.Add(new DcsFrameBoundary(textByteOffset, frame));
     }
 
-    private static void WriteByte(ArrayBufferWriter<byte> writer, byte value)
+    private static ReadOnlySpan<byte> AppendText(
+        ReadOnlySpan<byte> text,
+        ReadOnlySpan<byte> run,
+        int maximumRemainingLength,
+        scoped ref byte[]? buffer)
     {
-        writer.GetSpan(1)[0] = value;
-        writer.Advance(1);
+        if (text.IsEmpty)
+        {
+            return run;
+        }
+
+        if (buffer is null)
+        {
+            buffer = new byte[text.Length + maximumRemainingLength];
+            text.CopyTo(buffer);
+        }
+
+        run.CopyTo(buffer.AsSpan(text.Length));
+        return buffer.AsSpan(0, text.Length + run.Length);
+    }
+
+    /// <summary>
+    /// Returns the length of the text at the start of <paramref name="data"/> and moves the UTF-8 state
+    /// to its end. The text ends before a DCS introducer, or before a final ESC that can still become one.
+    /// </summary>
+    private int ScanGroundText(ReadOnlySpan<byte> data)
+    {
+        var length = 0;
+        while (true)
+        {
+            var offset = data[length..].IndexOfAny((byte)0x1b, (byte)0x90);
+            if (offset < 0)
+            {
+                length = data.Length;
+                break;
+            }
+
+            length += offset;
+            var endsText = data[length] == 0x1b
+                ? length == data.Length - 1 || data[length + 1] == (byte)'P'
+                : GetUtf8ContinuationBytesRemaining(data[..length]) == 0;
+            if (endsText)
+            {
+                break;
+            }
+
+            length++;
+        }
+
+        _utf8ContinuationBytesRemaining = GetUtf8ContinuationBytesRemaining(data[..length]);
+        return length;
+    }
+
+    /// <summary>
+    /// Returns how many UTF-8 continuation bytes can follow <paramref name="text"/>, which continues
+    /// the text that produced the current state.
+    /// </summary>
+    private int GetUtf8ContinuationBytesRemaining(ReadOnlySpan<byte> text)
+    {
+        // A lead byte allows at most three continuation bytes, and any other byte
+        // outside 80..BF allows none, so the last three bytes decide.
+        for (var trailing = 0; trailing < 3 && trailing < text.Length; trailing++)
+        {
+            var value = text[^(trailing + 1)];
+            if (value is < 0x80 or > 0xbf)
+            {
+                return Math.Max(0, GetUtf8ContinuationByteCount(value) - trailing);
+            }
+        }
+
+        return Math.Max(0, _utf8ContinuationBytesRemaining - text.Length);
     }
 
     private static int GetUtf8ContinuationByteCount(byte value) => value switch

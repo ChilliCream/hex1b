@@ -47,7 +47,7 @@ public sealed partial class Hex1bTerminal
         var fastPath = _workloadFilters.Count == 0 && rawPassthrough;
 
         // The new baseline supersedes any unfinished prefix from the previous stream.
-        _incompleteSequenceBuffer = "";
+        _incompleteSequenceLength = 0;
         _discardingProgramStatus = false;
         _discardedProgramStatusEscape = false;
         _utf8Decoder.Reset();

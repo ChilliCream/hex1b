@@ -50,6 +50,61 @@ public class AnsiTokenizerTests
         Assert.AreEqual("Hello 👨‍👩‍👧 World", textToken.Text);
     }
 
+    [TestMethod]
+    public void Tokenize_NonAsciiAndUnhandledControlCharacters_StayInOneTextToken()
+    {
+        string[] texts =
+        [
+            "\u2588\u2593 \u00fc\u00b7x\u754c",   // ASCII and non-ASCII in turns
+            "e\u0301\U0001f469\u200d\U0001f4bb!", // Combining mark and joined emoji
+            "a\u0007\u0301\0\u007f\u0085\u00a0b", // Control characters without a token of their own
+            "a\u009d\u0301b\u0090c\u009fd",       // C1 introducers without a terminator
+            "a\ud83d\u00fc\udc69",                // Unpaired surrogates
+        ];
+
+        foreach (var text in texts)
+        {
+            var result = AnsiTokenizer.Tokenize($"{text}\n{text}\x1b[1m{text}");
+
+            TestSeq.Collection(result,
+                t => Assert.AreEqual(text, TestSeq.IsType<TextToken>(t).Text),
+                t => Assert.AreSame(ControlCharacterToken.LineFeed, t),
+                t => Assert.AreEqual(text, TestSeq.IsType<TextToken>(t).Text),
+                t => TestSeq.IsType<SgrToken>(t),
+                t => Assert.AreEqual(text, TestSeq.IsType<TextToken>(t).Text));
+        }
+    }
+
+    [TestMethod]
+    public void Tokenize_C1IntroducerInNonAsciiText_StartsSequence()
+    {
+        var result = AnsiTokenizer.Tokenize("\u754c\u009d2;t\u009c\u754c\u009fGa=q\u009c\u754c\u0090q\u009c\u754c");
+
+        TestSeq.Collection(result,
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text),
+            t => TestSeq.IsType<OscToken>(t),
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text),
+            t => TestSeq.IsType<KgpToken>(t),
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text),
+            t => TestSeq.IsType<DcsToken>(t),
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text));
+    }
+
+    [TestMethod]
+    public void TokenizeWithoutDcs_ListWithTokens_AppendsToList()
+    {
+        List<AnsiToken> tokens = [ControlCharacterToken.Tab];
+
+        AnsiTokenizer.TokenizeWithoutDcs("a\n", tokens);
+        AnsiTokenizer.TokenizeWithoutDcs("b", tokens);
+
+        TestSeq.Collection(tokens,
+            t => Assert.AreSame(ControlCharacterToken.Tab, t),
+            t => Assert.AreEqual("a", TestSeq.IsType<TextToken>(t).Text),
+            t => Assert.AreSame(ControlCharacterToken.LineFeed, t),
+            t => Assert.AreEqual("b", TestSeq.IsType<TextToken>(t).Text));
+    }
+
     #endregion
 
     #region Control Character Tests
@@ -1143,6 +1198,185 @@ public class AnsiTokenizerTests
         var moveToken = TestSeq.IsType<CursorMoveToken>(token);
         Assert.AreEqual(expectedDirection, moveToken.Direction);
         Assert.AreEqual(expectedCount, moveToken.Count);
+    }
+
+    #endregion
+
+    #region CSI Parameter Edge Cases
+
+    [TestMethod]
+    public void Tokenize_CursorPositionParameters_KeepsValuesAndOriginalText()
+    {
+        AssertTokens("\x1b[H", new CursorPositionToken(1, 1, ""));
+        AssertTokens("\x1b[;H", new CursorPositionToken(1, 1, ";"));
+        AssertTokens("\x1b[1;1H", new CursorPositionToken(1, 1, "1;1"));
+        AssertTokens("\x1b[5;H", new CursorPositionToken(5, 1, "5;"));
+        AssertTokens("\x1b[;7H", new CursorPositionToken(1, 7, ";7"));
+        AssertTokens("\x1b[0;0H", new CursorPositionToken(0, 0, "0;0"));
+        AssertTokens("\x1b[-2;+3f", new CursorPositionToken(-2, 3, "-2;+3"));
+        AssertTokens("\x1b[ 5 ;007H", new CursorPositionToken(5, 7, " 5 ;007"));
+        AssertTokens("\x1b[0000000012;4H", new CursorPositionToken(12, 4, "0000000012;4"));
+        AssertTokens("\x1b[2147483647;4H", new CursorPositionToken(int.MaxValue, 4, "2147483647;4"));
+        AssertTokens("\x1b[2147483648;4H", new CursorPositionToken(1, 4, "2147483648;4"));
+        AssertTokens("\x1b[3;4;5H", new CursorPositionToken(3, 4, "3;4;5"));
+        AssertTokens("\x1b[3:1;4H", new CursorPositionToken(1, 4, "3:1;4"));
+        AssertTokens("\x1b[>3;4H", new CursorPositionToken(1, 4, ">3;4"));
+        AssertTokens("\x1b[?3;4H", new CursorPositionToken(3, 4, "3;4"));
+    }
+
+    [TestMethod]
+    public void Tokenize_CursorMoveParameters_FallBackToOne()
+    {
+        AssertTokens("\x1b[0C", new CursorMoveToken(CursorMoveDirection.Forward, 1));
+        AssertTokens("\x1b[-3C", new CursorMoveToken(CursorMoveDirection.Forward, 1));
+        AssertTokens("\x1b[+3C", new CursorMoveToken(CursorMoveDirection.Forward, 3));
+        AssertTokens("\x1b[15A", new CursorMoveToken(CursorMoveDirection.Up, 15));
+        AssertTokens("\x1b[16A", new CursorMoveToken(CursorMoveDirection.Up, 16));
+        AssertTokens("\x1b[99999999999B", new CursorMoveToken(CursorMoveDirection.Down, 1));
+        AssertTokens("\x1b[>5D", new CursorMoveToken(CursorMoveDirection.Back, 1));
+        AssertTokens("\x1b[?5D", new CursorMoveToken(CursorMoveDirection.Back, 5));
+        AssertTokens("\x1b[;C", new CursorMoveToken(CursorMoveDirection.Forward, 1));
+        AssertTokens("\x1b[5;C", new CursorMoveToken(CursorMoveDirection.Forward, 5));
+        AssertTokens("\x1b[5;1C", new CursorMoveToken(CursorMoveDirection.Forward, 5));
+        AssertTokens("\x1b[5;2C", new ArrowKeyToken(CursorMoveDirection.Forward, 2));
+        AssertTokens("\x1b[;5C", new ArrowKeyToken(CursorMoveDirection.Forward, 5));
+        AssertTokens("\x1b[1;5;9C", new ArrowKeyToken(CursorMoveDirection.Forward, 5));
+        AssertTokens("\x1b[E", new CursorMoveToken(CursorMoveDirection.NextLine, 1));
+        AssertTokens("\x1b[3E", new CursorMoveToken(CursorMoveDirection.NextLine, 3));
+        AssertTokens("\x1b[3;4E", new CursorMoveToken(CursorMoveDirection.NextLine, 1));
+        AssertTokens("\x1b[F", new CursorMoveToken(CursorMoveDirection.PreviousLine, 1));
+        AssertTokens("\x1b[2F", new CursorMoveToken(CursorMoveDirection.PreviousLine, 2));
+        AssertTokens("\x1b[0G", new CursorColumnToken(1));
+        AssertTokens("\x1b[80G", new CursorColumnToken(80));
+        AssertTokens("\x1b[12d", new CursorRowToken(12));
+        AssertTokens("\x1b[;5X", new EraseCharacterToken(1));
+        AssertTokens("\x1b[5X", new EraseCharacterToken(5));
+        AssertTokens("\x1b[0L", new InsertLinesToken(1));
+        AssertTokens("\x1b[0@", new InsertCharacterToken(0));
+        AssertTokens("\x1b[-1P", new DeleteCharacterToken(1));
+    }
+
+    [TestMethod]
+    public void Tokenize_ModifiedFunctionKeys_NeedExactlyTwoParameters()
+    {
+        AssertTokens("\x1b[1;5P", new SpecialKeyToken(11, 5));
+        AssertTokens("\x1b[1;5Q", new SpecialKeyToken(12, 5));
+        AssertTokens("\x1b[1;5R", new SpecialKeyToken(13, 5));
+        AssertTokens("\x1b[1;16S", new SpecialKeyToken(14, 16));
+        AssertTokens("\x1b[1;17S", new ScrollUpToken(1));
+        AssertTokens("\x1b[1;1P", new DeleteCharacterToken(1));
+        AssertTokens("\x1b[1;5;P", new DeleteCharacterToken(1));
+        AssertTokens("\x1b[2;5P", new DeleteCharacterToken(1));
+        AssertTokens("\x1b[2Q", new UnrecognizedSequenceToken("\x1b[2Q"));
+        AssertTokens("\x1b[24;80R", new UnrecognizedSequenceToken("\x1b[24;80R"));
+        AssertTokens("\x1b[1;17F", new SpecialKeyToken(4, 17));
+        AssertTokens("\x1b[1;1F", new CursorMoveToken(CursorMoveDirection.PreviousLine, 1));
+        AssertTokens("\x1b[1;5;F", new CursorMoveToken(CursorMoveDirection.PreviousLine, 1));
+        AssertTokens("\x1b[~", new SpecialKeyToken(0, 1));
+        AssertTokens("\x1b[;5~", new SpecialKeyToken(0, 1));
+        AssertTokens("\x1b[3;~", new SpecialKeyToken(3, 1));
+        AssertTokens("\x1b[3;5;7~", new SpecialKeyToken(3, 5));
+    }
+
+    [TestMethod]
+    public void Tokenize_ModeParameters_SkipsPartsThatAreNotNumbers()
+    {
+        AssertTokens("\x1b[?h");
+        AssertTokens("\x1b[l");
+        AssertTokens("\x1b[?;25;;!;?7;1049;l", new PrivateModeToken(25, false), new PrivateModeToken(1049, false));
+        AssertTokens("\x1b[?-5;+6;99999999999h", new PrivateModeToken(-5, true), new PrivateModeToken(6, true));
+        AssertTokens("\x1b[4;20h", new StandardModeToken(4, true), new StandardModeToken(20, true));
+        AssertTokens("\x1b[>4l");
+    }
+
+    [TestMethod]
+    public void Tokenize_EraseAndRegionParameters_UseDefaults()
+    {
+        AssertTokens("\x1b[3J", new ClearScreenToken(ClearMode.AllAndScrollback));
+        AssertTokens("\x1b[4J", new ClearScreenToken(ClearMode.ToEnd));
+        AssertTokens("\x1b[2;1J", new ClearScreenToken(ClearMode.ToEnd));
+        AssertTokens("\x1b[?2J", new ClearScreenToken(ClearMode.All, Selective: true));
+        AssertTokens("\x1b[3K", new ClearLineToken(ClearMode.ToEnd));
+        AssertTokens("\x1b[-1K", new ClearLineToken(ClearMode.ToEnd));
+        AssertTokens("\x1b[?K", new ClearLineToken(ClearMode.ToEnd, Selective: true));
+        AssertTokens("\x1b[?1K", new ClearLineToken(ClearMode.ToStart, Selective: true));
+        AssertTokens("\x1b[;r", new ScrollRegionToken(0, 0));
+        AssertTokens("\x1b[5r", new ScrollRegionToken(5, 0));
+        AssertTokens("\x1b[;20r", new ScrollRegionToken(0, 20));
+        AssertTokens("\x1b[2;20;9r", new ScrollRegionToken(2, 20));
+        AssertTokens("\x1b[;178s", new LeftRightMarginToken(1, 178));
+        AssertTokens("\x1b[5;s", new LeftRightMarginToken(5, 0));
+        AssertTokens("\x1b[;;5$z", new RectangularEraseToken(1, 1, 5, 1, Selective: false));
+        AssertTokens("\x1b[;g", new TabClearToken(0));
+    }
+
+    [TestMethod]
+    public void Tokenize_IntermediatesAndPrivateMarkers_KeepTheirMeaning()
+    {
+        AssertTokens("\x1b[!p", SoftResetToken.Instance);
+        AssertTokens("\x1b[?!p", new UnrecognizedSequenceToken("\x1b[?!p"));
+        AssertTokens("\x1b[0!p", new UnrecognizedSequenceToken("\x1b[0!p"));
+        AssertTokens("\x1b[c", new DeviceAttributesQueryToken());
+        AssertTokens("\x1b[0c", new DeviceAttributesQueryToken());
+        AssertTokens("\x1b[00c", new UnrecognizedSequenceToken("\x1b[00c"));
+        AssertTokens("\x1b[>0c", new UnrecognizedSequenceToken("\x1b[>0c"));
+        AssertTokens("\x1b[?0c", new UnrecognizedSequenceToken("\x1b[?0c"));
+        AssertTokens("\x1b[ 14t", new WindowOperationToken(14));
+        AssertTokens("\x1b[14;2t", new UnrecognizedSequenceToken("\x1b[14;2t"));
+        AssertTokens("\x1b[?6n", new DeviceStatusReportToken(6));
+        AssertTokens("\x1b[;n", new UnrecognizedSequenceToken("\x1b[;n"));
+        AssertTokens("\x1b[ 1\" q", new DecscaToken(1));
+        AssertTokens("\x1b[\"q", new DecscaToken(0));
+        AssertTokens("\x1b[1  q", new UnrecognizedSequenceToken("\x1b[1  q"));
+        AssertTokens("\x1b['~", new DeleteColumnsToken(1));
+        AssertTokens("\x1b[0'~", new DeleteColumnsToken(0));
+        AssertTokens("\x1b[3$y", new UnrecognizedSequenceToken("\x1b[3$y"));
+    }
+
+    [TestMethod]
+    public void Tokenize_RepeatedCursorAndModeSequences_ReusesTokens()
+    {
+        var text = string.Concat(Enumerable.Repeat("\x1b[?25l\x1b[12;40H\x1b[K\x1b[C\x1b[J", 100));
+
+        var tokens = AnsiTokenizer.Tokenize(text);
+
+        Assert.HasCount(500, tokens);
+        // Tests that run in parallel share the tables, so leave room for replaced tokens.
+        var instances = new HashSet<object>(tokens, ReferenceEqualityComparer.Instance);
+        Assert.IsTrue(instances.Count < 50, $"Expected reused tokens, but found {instances.Count} instances.");
+    }
+
+    [TestMethod]
+    public void Tokenize_MorePositionsAndModesThanSharedTokensOnManyThreads_KeepsValues()
+    {
+        // Many of these share a slot, so they replace each other all the time.
+        var positions = (from row in Enumerable.Range(1, 40)
+                         from column in Enumerable.Range(1, 100)
+                         select (Row: row, Column: column)).ToArray();
+        var positionText = string.Concat(positions.Select(p => $"\x1b[{p.Row};{p.Column}H"));
+        var modeText = string.Concat(Enumerable.Range(0, 2_100).Select(mode => $"\x1b[?{mode}h\x1b[?{mode}l"));
+
+        Parallel.For(0, 8, _ =>
+        {
+            var tokens = AnsiTokenizer.Tokenize(positionText);
+            Assert.HasCount(positions.Length, tokens);
+            for (var i = 0; i < tokens.Count; i++)
+            {
+                var (row, column) = positions[i];
+                Assert.AreEqual(new CursorPositionToken(row, column, $"{row};{column}"), tokens[i]);
+            }
+
+            tokens = AnsiTokenizer.Tokenize(modeText);
+            Assert.HasCount(4_200, tokens);
+            for (var i = 0; i < tokens.Count; i++)
+                Assert.AreEqual(new PrivateModeToken(i / 2, i % 2 == 0), tokens[i]);
+        });
+    }
+
+    private static void AssertTokens(string input, params AnsiToken[] expected)
+    {
+        var printableInput = input.Replace("\x1b", "ESC");
+        TestSeq.AreEqual(expected, AnsiTokenizer.Tokenize(input), $"Input: {printableInput}");
     }
 
     #endregion
