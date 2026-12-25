@@ -17,6 +17,7 @@ let renderedBlink;
 let renderedRenditions;
 let renderedDecorations;
 let imageUpdate;
+let imageUpdates = 0;
 let resourceMetrics = {};
 globalThis.self = {
   addEventListener(type, handler) { listeners.set(type, handler); },
@@ -45,7 +46,10 @@ const renderer = {
   backend: { kind: "webgl2" },
   disposed: false,
   resize() {},
-  async updateImages() { await imageUpdate?.promise; },
+  async updateImages() {
+    imageUpdates++;
+    await imageUpdate?.promise;
+  },
   prepareGlyphs() {},
   render(cells, metadata, blink, _links, palette) {
     renderedText = cells.map(cell => cell?.text ?? " ").join("");
@@ -77,6 +81,8 @@ parentPort.on("message", ({ id, action, message, buffer, details }) => {
         for (const callback of animations.splice(0)) callback(performance.now());
         break;
       case "hold": holdPresentation = true; break;
+      // Every GPU wait hangs until release, also one without a draw before it.
+      case "holdGpu": presentation = Promise.withResolvers(); break;
       case "holdImages": imageUpdate = Promise.withResolvers(); break;
       case "releaseImages": imageUpdate?.resolve(); imageUpdate = undefined; break;
       case "release":
@@ -105,6 +111,7 @@ parentPort.on("message", ({ id, action, message, buffer, details }) => {
       ...(action === "renderedBlink" ? { result: renderedBlink } : {}),
       ...(action === "renderedRenditions" ? { result: renderedRenditions } : {}),
       ...(action === "renderedDecorations" ? { result: renderedDecorations } : {}),
+      ...(action === "imageUpdates" ? { result: imageUpdates } : {}),
       ...(action === "rendererState" ? { result: { disposed: renderer.disposed, text: renderedText } } : {}) });
   }).catch(error => parentPort.postMessage({ type: "failure", id, error: error.stack }));
 });
