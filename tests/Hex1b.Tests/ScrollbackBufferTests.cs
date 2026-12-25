@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Hex1b.Tokens;
 
 namespace Hex1b.Tests;
@@ -406,6 +407,30 @@ public class ScrollbackBufferTests
         buffer.Push(MakeRow("next"), 10, default);
 
         Assert.IsTrue(removed);
+    }
+
+    [TestMethod]
+    public void Clear_NewestRowHasAHyperlink_DoesNotKeepTheLinkData()
+    {
+        var buffer = CreateBuffer();
+        var data = PushRowWithHyperlink(buffer);
+
+        buffer.Clear();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.IsFalse(data.IsAlive);
+        GC.KeepAlive(buffer);
+    }
+
+    // Not inlined, so that no local of the test can keep the link reachable.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference PushRowWithHyperlink(ScrollbackBuffer buffer)
+    {
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => { });
+        buffer.Push([new("a", null, null, TrackedHyperlink: link)], 1, default);
+        return new WeakReference(link.Data);
     }
 
     [TestMethod]
