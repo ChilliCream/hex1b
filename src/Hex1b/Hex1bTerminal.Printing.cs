@@ -38,7 +38,7 @@ public sealed partial class Hex1bTerminal
             if (end <= right && row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
                 SetCell(_cursorY, end, TerminalCell.Empty);
 
-            var writtenAt = _timeProvider.GetUtcNow();
+            var writtenAt = _outputTime;
             var attributes = _cursorProtected ? _currentAttributes | CellAttributes.Protected : _currentAttributes;
             var style = new TerminalCell(
                 " ", _currentForeground, _currentBackground, attributes, Sequence: 0, writtenAt,

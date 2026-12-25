@@ -1525,6 +1525,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
                 IReadOnlyList<AnsiToken> tokens;
                 IReadOnlyDictionary<DcsToken, DcsFrame>? framedDcs = null;
+                var plainLength = 0;
+                var plainTokenCount = 0;
 
                 if (preTokenizedTokens != null &&
                     !_discardingProgramStatus &&
@@ -1535,12 +1537,15 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 }
                 else
                 {
-                    var tokenization = TokenizeRawWorkloadOutput(data.Span);
+                    // Without filters and impacts, nothing needs tokens for plain text at the start of the chunk.
+                    if (rawProcessingFastPath)
+                        plainLength = MeasurePlainOutput(data.Span, out plainTokenCount);
+                    var tokenization = TokenizeRawWorkloadOutput(data.Span[plainLength..]);
                     tokens = tokenization.Tokens;
                     framedDcs = tokenization.FramedDcs;
                 }
                 
-                _metrics.TerminalOutputTokens.Record(tokens.Count);
+                _metrics.TerminalOutputTokens.Record(plainTokenCount + tokens.Count);
                 
                 // FAST PATH: If no filters are active AND presentation doesn't need cell impacts,
                 // apply tokens to buffer and forward bytes directly.
@@ -1549,7 +1554,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 {
                     // Still apply tokens to internal buffer so CreateSnapshot() works
                     Hmp1ApplyingWorkloadOutput = true;
-                    ApplyTokens(tokens, framedDcs);
+                    ApplyTokens(tokens, framedDcs, data.Span[..plainLength]);
                     Hmp1ApplyingWorkloadOutput = false;
                     continue;
                 }
@@ -3181,9 +3186,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// </remarks>
     /// <param name="tokens">The tokens to apply.</param>
     /// <param name="framedDcs">Structured DCS frames already parsed from raw bytes.</param>
+    /// <param name="plainOutput">Plain output of the same batch that comes before the tokens.</param>
     internal void ApplyTokens(
         IReadOnlyList<AnsiToken> tokens,
-        IReadOnlyDictionary<DcsToken, DcsFrame>? framedDcs = null)
+        IReadOnlyDictionary<DcsToken, DcsFrame>? framedDcs = null,
+        ReadOnlySpan<byte> plainOutput = default)
     {
         lock (_bufferLock)
         {
@@ -3192,6 +3199,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
             using var application = new CaptureApplication(this);
             _outputTime = _timeProvider.GetUtcNow();
+            tokens = ApplyPlainOutput(plainOutput, tokens);
             foreach (var token in tokens)
             {
                 if (_disposed)

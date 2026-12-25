@@ -1,0 +1,204 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
+using System.Text;
+using System.Threading.Channels;
+using Hex1b.Automation;
+using Hex1b.Diagnostics;
+using Hex1b.Tokens;
+
+namespace Hex1b.Tests;
+
+/// <summary>
+/// Plain text at the start of a raw chunk skips the tokens. A workload filter needs the tokens, so a terminal
+/// with one is the reference: both must show the same screen and count the same tokens after every chunk.
+/// </summary>
+[TestClass]
+public class PlainOutputTests
+{
+    [TestMethod]
+    [DataRow("one\r\ntwo three four five\nsix\r\n\r\nseven\r\neight\r\nnine", DisplayName = "wrap and scroll")]
+    [DataRow("\x1b[31mred\r\nline\r\n\x1b[0mplain\r\nabc", DisplayName = "colors")]
+    [DataRow("ae\u0301b\r\nnext\u0301\r\n\u754c\u754c\rabc\r\nabcdefghijk\u754c", DisplayName = "combining and wide")]
+    [DataRow("\U0001f469\u200dab\r\nc\u007fd\u0001e\r\nf", DisplayName = "joiner and other controls")]
+    [DataRow("a\tb\bc\r\nd", DisplayName = "tab and backspace")]
+    [DataRow("\x1b(0lqk\r\nx x\r\n\x1b(Babc\r\n", DisplayName = "line drawing charset")]
+    [DataRow("abc\r\x1b[4hXY\r\nZ\r\n\x1b[4lw", DisplayName = "insert mode")]
+    [DataRow("\x1b]8;;https://example.test\alink\r\nmore\x1b]8;;\arest\r\n", DisplayName = "hyperlink")]
+    [DataRow("\x1b[20hab\ncd\nef\n\x1b[?7labcdefghijklmnop\r\nq", DisplayName = "newline mode without wraparound")]
+    [DataRow("\x1b[?69h\x1b[3;8sabcdefgh\r\nij\r\nkl\r\nmn\r\n", DisplayName = "horizontal margins")]
+    [DataRow("\x1b]2;ti\r\ntle\atext\r\nmore", DisplayName = "line break inside OSC")]
+    [DataRow("\x1bP1+r54\r\n4e\x1b\\text\r\nmore", DisplayName = "line break inside DCS")]
+    public async Task Output_EverySplit_MatchesTokenPath(string output)
+    {
+        var bytes = Encoding.UTF8.GetBytes(output);
+        for (var split = 1; split <= bytes.Length; split++)
+        {
+            // The final mark must join the last printed cell, whichever path printed it.
+            await AssertMatchesTokenPathAsync(
+                $"split {split}", bytes[..split], bytes[split..], Encoding.UTF8.GetBytes("\u0301z"));
+        }
+    }
+
+    [TestMethod]
+    public async Task Output_PlainChunksAfterUnfinishedInput_MatchesTokenPath()
+    {
+        await AssertMatchesTokenPathAsync("unfinished UTF-8",
+            [0x41, 0xe2, 0x94], "bc\r\nd"u8.ToArray(), [0xe0, 0x80], "e\r\n"u8.ToArray(), [0xf0, 0x1b], "[1mx\r\n"u8.ToArray());
+        await AssertMatchesTokenPathAsync("oversized program status",
+            Encoding.ASCII.GetBytes("\x1b]7501;" + new string('x', TerminalProgramStatusCodec.MaximumSequenceBytes + 1)),
+            "discarded\r\n"u8.ToArray(), "\x1b\\shown\r\n"u8.ToArray(), "next\r\n"u8.ToArray());
+    }
+
+    [TestMethod]
+    public async Task Output_LongPlainLine_MatchesTokenPath()
+    {
+        var line = string.Concat(Enumerable.Range(0, 200).Select(value => $"{value} "));
+
+        await AssertMatchesTokenPathAsync("long line", Encoding.ASCII.GetBytes(line + "\r\n" + line));
+    }
+
+    [TestMethod]
+    public async Task Output_PlainStartOfChunk_IsAppliedAndCapturedWithTheRest()
+    {
+        const string output = "one\r\ntwo\r\n\x1b[31mred";
+        await using var observed = new ObservedTerminal();
+        var invalidations = new ConcurrentQueue<bool>();
+        observed.Terminal.PresentationInvalidated += () =>
+        {
+            using var snapshot = observed.Terminal.CreateSnapshot();
+            invalidations.Enqueue(snapshot.ContainsText("one") && snapshot.ContainsText("red"));
+        };
+
+        await observed.WriteAsync(Encoding.ASCII.GetBytes(output));
+        Assert.IsTrue(TestSeq.Single(invalidations));
+
+        var captured = new ConcurrentQueue<string>();
+        await using var capture = await observed.Terminal.BeginCaptureAsync((item, _) =>
+        {
+            if (item.Kind == TerminalCaptureEventKind.Output)
+                captured.Enqueue(item.Output);
+            return ValueTask.CompletedTask;
+        }, TestContext.Current.CancellationToken);
+        await observed.WriteAsync(Encoding.ASCII.GetBytes(output));
+        using var final = await capture.DetachAsync(TestContext.Current.CancellationToken);
+        Assert.AreEqual(output, TestSeq.Single(captured));
+    }
+
+    private static async Task AssertMatchesTokenPathAsync(string message, params byte[][] chunks)
+    {
+        using var filter = new AsciinemaRecorder();
+        await using var reference = new ObservedTerminal(filter);
+        await using var observed = new ObservedTerminal();
+
+        for (var index = 0; index < chunks.Length; index++)
+        {
+            // An empty output item is EOF.
+            if (chunks[index].Length == 0)
+                continue;
+            await reference.WriteAsync(chunks[index]);
+            await observed.WriteAsync(chunks[index]);
+            AssertSameState(reference.Terminal, observed.Terminal, $"{message}, chunk {index}");
+        }
+        TestSeq.AreEqual(reference.TokenCounts, observed.TokenCounts, message);
+    }
+
+    private static void AssertSameState(Hex1bTerminal reference, Hex1bTerminal observed, string message)
+    {
+        using var expected = reference.CreateSnapshot(20);
+        using var actual = observed.CreateSnapshot(20);
+        Assert.AreEqual(expected.Height, actual.Height, message);
+        Assert.AreEqual(expected.CursorX, actual.CursorX, message);
+        Assert.AreEqual(expected.CursorY, actual.CursorY, message);
+        Assert.AreEqual(reference.PendingWrap, observed.PendingWrap, message);
+        for (var row = 0; row < expected.Height; row++)
+        {
+            for (var column = 0; column < expected.Width; column++)
+            {
+                var a = expected.GetCell(column, row);
+                var b = actual.GetCell(column, row);
+                var position = $"{message}, ({column},{row})";
+                Assert.AreEqual(a.Character, b.Character, position);
+                Assert.AreEqual(a.Attributes, b.Attributes, position);
+                Assert.AreEqual(a.Foreground, b.Foreground, position);
+                Assert.AreEqual(a.Background, b.Background, position);
+                Assert.AreEqual(a.HyperlinkData?.Uri, b.HyperlinkData?.Uri, position);
+            }
+        }
+    }
+
+    private sealed class ObservedTerminal : IAsyncDisposable
+    {
+        private readonly ChunkWorkload _workload = new();
+        private readonly Hex1bMetrics _metrics = new();
+        private readonly MeterListener _listener = new();
+
+        internal ObservedTerminal(IHex1bTerminalWorkloadFilter? filter = null)
+        {
+            _listener.InstrumentPublished = (instrument, listener) =>
+            {
+                if (ReferenceEquals(instrument.Meter, _metrics.Meter) &&
+                    instrument.Name == "hex1b.terminal.output.tokens")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            _listener.SetMeasurementEventCallback<int>((_, value, _, _) => TokenCounts.Add(value));
+            _listener.Start();
+
+            var builder = Hex1bTerminal.CreateBuilder().WithWorkload(_workload)
+                .WithHeadless(new TerminalCapabilities { SupportsRetroactiveVariationSelectors = true })
+                .WithDimensions(12, 4).WithScrollback(20).WithMetrics(_metrics);
+            if (filter is not null)
+                builder.AddWorkloadFilter(filter);
+            Terminal = builder.Build();
+        }
+
+        internal Hex1bTerminal Terminal { get; }
+
+        internal List<int> TokenCounts { get; } = [];
+
+        internal Task WriteAsync(byte[] chunk) => _workload.WriteAsync(chunk);
+
+        public async ValueTask DisposeAsync()
+        {
+            await Terminal.DisposeAsync();
+            _listener.Dispose();
+            _metrics.Dispose();
+        }
+    }
+
+    private sealed class ChunkWorkload : IHex1bTerminalTokenWorkloadAdapter
+    {
+        private readonly Channel<WorkloadOutputItem> _output = Channel.CreateUnbounded<WorkloadOutputItem>();
+
+        public event Action? Disconnected { add { } remove { } }
+
+        /// <summary>Completes when the terminal has finished with the chunk.</summary>
+        internal async Task WriteAsync(byte[] chunk)
+        {
+            var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await _output.Writer.WriteAsync(new WorkloadOutputItem(chunk, Tokens: null)
+            {
+                PooledTokens = [],
+                PooledTokensReturn = _ => processed.TrySetResult()
+            }, TestContext.Current.CancellationToken);
+            await processed.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+
+        public ValueTask<WorkloadOutputItem> ReadOutputItemAsync(CancellationToken ct = default) =>
+            _output.Reader.ReadAsync(ct);
+
+        public async ValueTask<ReadOnlyMemory<byte>> ReadOutputAsync(CancellationToken ct = default) =>
+            (await ReadOutputItemAsync(ct)).Bytes;
+
+        public ValueTask WriteInputAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default) =>
+            ValueTask.CompletedTask;
+
+        public ValueTask ResizeAsync(int width, int height, CancellationToken ct = default) =>
+            ValueTask.CompletedTask;
+
+        public ValueTask DisposeAsync()
+        {
+            _output.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
+    }
+}
