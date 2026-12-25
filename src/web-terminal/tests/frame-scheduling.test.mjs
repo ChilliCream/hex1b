@@ -61,3 +61,19 @@ test("Frames and local changes share one draw per animation frame, in order", as
   }
   assert.deepEqual(acknowledged(w), [1, 2, 3, 4]);
 });
+
+test("A frame that ends without a draw is acknowledged only after the GPU completed its uploads", async t => {
+  const w = await presentedWorker(t);
+  await w.request("holdGpu");
+  // Only the first of two marker pages arrives, so there is nothing to draw yet.
+  const history = { generation: "1", buffer: "main", totalRows: 1, liveTop: 0, top: 0, following: true,
+    requestId: 0, rowIds: ["1"], selection: { requestId: 0, status: "none", mode: "character", ranges: [], text: null },
+    copy: null, markers: [{ id: "command:1", source: "command", buffer: "main", row: 0, column: 0,
+      phase: "executing", exitCode: null }], markerResult: null,
+    markerPage: { revision: "1", offset: 0, total: 2 } };
+  await w.request("frame", { buffer: frame({ revision: 2, history }) });
+  assert.equal(await w.request("imageUpdates"), 2);
+  assert.deepEqual(acknowledged(w), [1]);
+  await w.request("release");
+  assert.deepEqual(acknowledged(w), [1, 2]);
+});
