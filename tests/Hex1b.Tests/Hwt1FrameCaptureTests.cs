@@ -151,6 +151,36 @@ public class Hwt1FrameCaptureTests
     }
 
     [TestMethod]
+    public void TryCaptureBrowserSnapshot_WriteToOneRow_MarksOnlyThatRow()
+    {
+        using var terminal = CreateTerminal();
+        var view = new View(terminal);
+        view.AssertNextFrame("initial");
+
+        Write(terminal, "\x1b[3;1Hx");
+        Assert.IsTrue(terminal.TryCaptureBrowserSnapshot(view.State, out var snapshot, out _, out _, out _));
+        snapshot.Dispose();
+
+        TestSeq.AreEqual([false, false, true, false, false, false, false, false], view.State.Screen.ChangedRows);
+    }
+
+    [TestMethod]
+    public void Encode_RowWithoutAMark_LeavesItOut()
+    {
+        using var terminal = CreateTerminal();
+        var view = new View(terminal);
+        view.AssertNextFrame("initial");
+
+        Write(terminal, "\x1b[2;1Hab\x1b[4;1Hcde");
+        Assert.IsTrue(terminal.TryCaptureBrowserSnapshot(view.State, out var snapshot, out _, out _, out _));
+        using var captured = snapshot;
+        // Only a test removes a mark of a changed row. This shows that the projection does not read such a row.
+        view.State.Screen.ChangedRows[1] = false;
+
+        Assert.AreEqual("cde".Length, view.CountCells(captured));
+    }
+
+    [TestMethod]
     public void Encode_FullFrames_ContainUnchangedRows()
     {
         using var terminal = CreateTerminal();
@@ -209,6 +239,10 @@ public class Hwt1FrameCaptureTests
         private readonly Hwt1RenderProjection _reference = new();
 
         public Hwt1ViewState State { get; } = new();
+
+        /// <returns>The number of cells in the frame of the view for a capture.</returns>
+        public int CountCells(Hex1bTerminalSnapshot snapshot)
+            => BinaryPrimitives.ReadInt32LittleEndian(Split(_projection.Encode(snapshot, Capabilities, 0, 0, 0)).Cells);
 
         /// <returns>The number of cells in the frame.</returns>
         public int AssertNextFrame(string step, bool forceFull = false, bool indexedColors = false)
