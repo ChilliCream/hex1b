@@ -16,7 +16,6 @@ public sealed partial class Hex1bTerminal
     private bool _textAnchorReflowPending;
     private long _nextCommandAnchorId;
     private long[]? _savedMainTextRowIds;
-    private Dictionary<long, long>? _savedMainTextHistoryRowIds;
     private int _customMarkerLimit;
     internal int TextAnchorCount => _textAnchors.Count;
 
@@ -49,6 +48,8 @@ public sealed partial class Hex1bTerminal
 
     private void RetainTextAnchorsInHistory(long rowId)
     {
+        if (_historyTextAnchors.Count == _textAnchors.Count)
+            return; // All anchors are in history already.
         foreach (var anchor in _textAnchors)
             if (!anchor.Alternate && anchor.RowId == rowId)
                 _historyTextAnchors.Add(anchor);
@@ -226,7 +227,6 @@ public sealed partial class Hex1bTerminal
     {
         EnsureTextRows();
         _savedMainTextRowIds = _textScreenRowIds;
-        _savedMainTextHistoryRowIds = new(_textHistoryRowIds);
     }
 
     private void InvalidateTextAnchorsInRange(int top, int bottom, int left, int right,
@@ -256,12 +256,7 @@ public sealed partial class Hex1bTerminal
             if (anchor.Alternate)
                 anchor.RowId = null;
         _textScreenRowIds = _savedMainTextRowIds ?? [];
-        _textHistoryRowIds.Clear();
-        if (_savedMainTextHistoryRowIds is not null)
-            foreach (var pair in _savedMainTextHistoryRowIds)
-                _textHistoryRowIds.Add(pair.Key, pair.Value);
         _savedMainTextRowIds = null;
-        _savedMainTextHistoryRowIds = null;
         InvalidateTextAnchorRetention();
     }
 

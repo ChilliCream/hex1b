@@ -43,21 +43,28 @@ public class TerminalScrollHistoryTests
     }
 
     [TestMethod]
-    public async Task Scroll_WithoutImages_AllocatesOnlyTheHistoryRow()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Scroll_WithoutImages_AllocatesOnlyTheHistoryRow(bool markInHistory)
     {
         const int lines = 1000;
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(new Hex1bAppWorkloadAdapter())
             .WithPresentation(new Hmp1PresentationAdapter(Width, Height)).WithDimensions(Width, Height)
-            .WithScrollback(50).Build();
+            .WithScrollback(lines + 50).Build();
         var output = AnsiTokenizer.Tokenize(string.Concat(Enumerable.Repeat("ab\r\n", lines)));
         terminal.ApplyTokens(output);
+        terminal.ApplyTokens(output);
+        if (markInHistory)
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\a"));
 
         var before = GC.GetAllocatedBytesForCurrentThread();
         terminal.ApplyTokens(output);
         var allocated = (GC.GetAllocatedBytesForCurrentThread() - before) / lines;
 
-        // The packed row takes about 370 bytes. Anything else that runs for each line adds at least 24.
-        Assert.IsLessThan(390L, allocated);
+        // The packed row takes about 180 bytes. Anything else that runs for each line adds at least 24.
+        Assert.IsLessThan(200L, allocated);
+        Assert.AreEqual(lines + 50, terminal.ScrollbackCount);
+        Assert.AreEqual(markInHistory ? 1 : 0, terminal.TextAnchorCount);
     }
 
     private static TerminalCell[] ScreenRow(Hex1bTerminal terminal, int row)

@@ -9,7 +9,6 @@ public sealed partial class Hex1bTerminal
     private long _textGeneration = 1;
     private long _nextTextRowId;
     private long[] _textScreenRowIds = [];
-    private readonly Dictionary<long, long> _textHistoryRowIds = [];
 
     internal event Action? PresentationInvalidated;
 
@@ -32,7 +31,16 @@ public sealed partial class Hex1bTerminal
     {
         _textGeneration = checked(_textGeneration + 1);
         _textScreenRowIds = [];
-        _textHistoryRowIds.Clear();
+        // The alternate screen shows no history. The main screen finds its rows unchanged when it returns.
+        if (!_inAlternateScreen)
+            _scrollbackBuffer?.ResetTextRowIds();
+    }
+
+    private long HistoryTextRowId(PackedScrollbackRow row)
+    {
+        if (row.TextRowId == 0)
+            row.TextRowId = checked(++_nextTextRowId);
+        return row.TextRowId;
     }
 
     private void InvalidateTextRows(int first, int last)
@@ -45,13 +53,15 @@ public sealed partial class Hex1bTerminal
 
     private void AdvanceTextRowsForScroll(int left, int right)
     {
-        InvalidateTextAnchorRetention();
         EnsureTextRows();
         if (_scrollTop != 0 || _scrollBottom != _height - 1 || left != 0 || right != _width - 1)
         {
             InvalidateTextRows(_scrollTop, _scrollBottom);
             return;
         }
+        // A row that moved to history kept its anchors.
+        if (_inAlternateScreen || _scrollbackBuffer is null)
+            InvalidateTextAnchorRetention();
         Array.Copy(_textScreenRowIds, 1, _textScreenRowIds, 0, _height - 1);
         _textScreenRowIds[^1] = checked(++_nextTextRowId);
     }
@@ -61,15 +71,8 @@ public sealed partial class Hex1bTerminal
         EnsureTextRows();
         var historyCount = _inAlternateScreen ? 0 : _scrollbackBuffer?.Count ?? 0;
         return new TerminalTextBuffer(_textGeneration, _inAlternateScreen, _width, _height, historyCount,
-            row =>
-            {
-                if (row >= historyCount)
-                    return _textScreenRowIds[row - historyCount];
-                var historyId = _scrollbackBuffer!.GetEntryAt(row).RowId;
-                if (!_textHistoryRowIds.TryGetValue(historyId, out var id))
-                    _textHistoryRowIds[historyId] = id = checked(++_nextTextRowId);
-                return id;
-            },
+            row => row >= historyCount ? _textScreenRowIds[row - historyCount] :
+                HistoryTextRowId(_scrollbackBuffer!.GetEntryAt(row).Packed),
             (row, column) =>
             {
                 if (row >= historyCount)

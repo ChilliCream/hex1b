@@ -731,6 +731,30 @@ public class Hwt1MarkerTests
     }
 
     [TestMethod]
+    public async Task Markers_InHistoryDuringAlternateScreen_KeepTheirRowUntilItIsEvicted()
+    {
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(new Hex1bAppWorkloadAdapter()).WithHeadless()
+            .WithDimensions(8, 2).WithScrollback(2).Build();
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\u0007old\r\none\r\ntwo"));
+        var view = new Hwt1ViewState();
+        var before = TestSeq.Single(Capture(terminal, view).Markers);
+
+        // Neither the alternate screen nor a new size of it touches the history of the main screen.
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049h1\r\n2\r\n3\r\n4"));
+        terminal.Resize(9, 2);
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?1049l"));
+
+        var after = TestSeq.Single(Capture(terminal, view).Markers);
+        Assert.AreEqual(before, after);
+        AssertMarkerText(terminal, after, "o");
+
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[2;1H\r\n3\r\n4"));
+        Assert.AreEqual(0, terminal.TextAnchorCount);
+        Assert.AreEqual(0, Capture(terminal, view).Markers.Length);
+    }
+
+    [TestMethod]
     public async Task Markers_ClearScrollbackWithoutBrowserObserver_PreservesScreenMetadata()
     {
         await using var terminal = Hex1bTerminal.CreateBuilder()

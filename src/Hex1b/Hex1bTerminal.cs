@@ -3708,7 +3708,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     anchor.RowId = null;
                 InvalidateTextAnchorRetention();
                 _savedMainTextRowIds = null;
-                _savedMainTextHistoryRowIds = null;
                 SetActivityState(TerminalActivityState.Default);
                 SetProgramStatus(new([]));
                 SetSynchronizedOutputMode(false);
@@ -4937,9 +4936,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         _kgpGraphicsState.EnterAlternateScreen();
         _sixelGraphicsState.EnterAlternateScreen();
         SaveMainTextCoordinates();
-        InvalidateTextCoordinates();
         _inAlternateScreen = true;
-        
+        InvalidateTextCoordinates();
+
         // If the presentation handles alternate screen natively, the real terminal
         // will clear on entry. We just need to update our internal buffer.
         // If not, we need to generate impacts so the presentation layer sees the clear.
@@ -5657,8 +5656,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         EnsureTextRows();
         var textRowId = _textScreenRowIds[row];
         var push = _scrollbackBuffer!.PushWithIdentity(
-            cells, _width - cells.Length, blank, _width, _outputTime, _screenBuffer.GetRendition(row));
-        _textHistoryRowIds[push.RowId] = textRowId;
+            cells, _width - cells.Length, blank, _width, _outputTime, _screenBuffer.GetRendition(row), textRowId);
         RetainTextAnchorsInHistory(textRowId);
         _scrollbackCallback?.Invoke(
             new ScrollbackRowEventArgs(this, _screenBuffer.Row(row).ToArray(), _width, _outputTime));
@@ -5667,14 +5665,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
     private void OnScrollbackRowPruned(ScrollbackPrunedRow pruned)
     {
-        if (_textHistoryRowIds.TryGetValue(pruned.RowId, out var rowId) ||
-            (_savedMainTextHistoryRowIds?.TryGetValue(pruned.RowId, out rowId) ?? false))
+        if (pruned.TextRowId != 0)
             foreach (var anchor in _textAnchors)
-                if (!anchor.Alternate && anchor.RowId == rowId)
+                if (!anchor.Alternate && anchor.RowId == pruned.TextRowId)
+                {
                     anchor.RowId = null;
-        _savedMainTextHistoryRowIds?.Remove(pruned.RowId);
-        _textHistoryRowIds.Remove(pruned.RowId);
-        InvalidateTextAnchorRetention();
+                    InvalidateTextAnchorRetention();
+                }
         CollectExpiredTextAnchors();
         if (pruned.Reason == ScrollbackPruneReason.Clear)
         {

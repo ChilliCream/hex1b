@@ -90,7 +90,8 @@ internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
         TerminalCell blank,
         int originalWidth,
         DateTimeOffset timestamp,
-        LineRendition rendition)
+        LineRendition rendition,
+        long textRowId = 0)
     {
         PackedScrollbackRow? evicted = null;
         long? evictedRowId = null;
@@ -109,6 +110,7 @@ internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
         }
 
         var row = _packer.Pack(cells, blankCount, blank, originalWidth, timestamp, rendition);
+        row.TextRowId = textRowId;
         row.AddReferences();
 
         var rowId = _nextRowId;
@@ -124,7 +126,8 @@ internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
             _rowPruned?.Invoke(new ScrollbackPrunedRow(
                 evictedRowId.Value,
                 successorRowId,
-                ScrollbackPruneReason.Capacity));
+                ScrollbackPruneReason.Capacity,
+                evicted!.TextRowId));
         }
 
         return new ScrollbackPushResult(
@@ -184,8 +187,18 @@ internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
     {
         ArgumentOutOfRangeException.ThrowIfNegative(index);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, _count);
-        var slot = ((_count == Capacity ? _head : 0) + index) % Capacity;
+        // Runs for every cell of history that a frame shows, so it wraps around without a division.
+        var slot = (_count == Capacity ? _head : 0) + index;
+        if (slot >= Capacity)
+            slot -= Capacity;
         return new ScrollbackEntry(_rowIds[slot], _rows[slot]);
+    }
+
+    /// <summary>Takes the identity in text coordinates away from all rows.</summary>
+    internal void ResetTextRowIds()
+    {
+        for (var index = 0; index < _count; index++)
+            GetEntryAt(index).Packed.TextRowId = 0;
     }
 
     /// <summary>
@@ -204,12 +217,14 @@ internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
             int idx = (startIndex + i) % Capacity;
             _rows[idx].ReleaseReferences();
             var rowId = _rowIds[idx];
+            var textRowId = _rows[idx].TextRowId;
             _rows[idx] = null!;
             _rowIds[idx] = 0;
             _rowPruned?.Invoke(new ScrollbackPrunedRow(
                 rowId,
                 SuccessorRowId: null,
-                ScrollbackPruneReason.Clear));
+                ScrollbackPruneReason.Clear,
+                textRowId));
         }
 
         _head = 0;

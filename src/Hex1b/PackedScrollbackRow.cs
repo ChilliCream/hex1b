@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Hex1b.Theming;
 
 namespace Hex1b;
@@ -9,25 +10,29 @@ namespace Hex1b;
 internal sealed class PackedScrollbackRow
 {
     private const string Blank = " ";
+    private const int MaxGraphemes = 0x80;
 
+    // Neighboring rows with the same runs share one array.
     private readonly PenRun[] _pens;
-    private readonly WriteRun[] _writes;
 
-    // The text up to the blanks at the end: one byte per cell when all of it is ASCII, otherwise one grapheme per cell.
-    private readonly byte[]? _ascii;
+    // The write runs, then the text up to the blanks at the end. A byte of the text is one cell: an ASCII character, or
+    // 0x80 plus an index into _graphemes. A row with too many graphemes for that has no text here and one grapheme per
+    // cell in _graphemes.
+    private readonly byte[] _data;
+    private readonly int _writesLength;
     private readonly string[]? _graphemes;
 
     private PackedScrollbackRow(
         int width, int originalWidth, DateTimeOffset timestamp, LineRendition rendition,
-        PenRun[] pens, WriteRun[] writes, byte[]? ascii, string[]? graphemes)
+        PenRun[] pens, byte[] data, int writesLength, string[]? graphemes)
     {
         Width = width;
         OriginalWidth = originalWidth;
         Timestamp = timestamp;
         Rendition = rendition;
         _pens = pens;
-        _writes = writes;
-        _ascii = ascii;
+        _data = data;
+        _writesLength = writesLength;
         _graphemes = graphemes;
     }
 
@@ -40,7 +45,12 @@ internal sealed class PackedScrollbackRow
 
     public LineRendition Rendition { get; }
 
-    public bool IsSoftWrapped => _pens is [.., { Cell.IsSoftWrap: true }];
+    /// <summary>The identity of the row in text coordinates, or zero while it has none.</summary>
+    public long TextRowId { get; set; }
+
+    public bool IsSoftWrapped => _pens is [.., { Pen.Cell.IsSoftWrap: true }];
+
+    private ReadOnlySpan<WriteRun> Writes => MemoryMarshal.Cast<byte, WriteRun>(_data.AsSpan(0, _writesLength));
 
     public TerminalCell CellAt(int column)
     {
@@ -49,59 +59,74 @@ internal sealed class PackedScrollbackRow
         var pen = 0;
         while (_pens[pen].End <= column)
             pen++;
+        var writes = Writes;
         var write = 0;
-        while (_writes[write].End <= column)
+        while (write < writes.Length && writes[write].End <= column)
             write++;
-        return Compose(column, _pens[pen], _writes[write]);
+        return Compose(column, _pens[pen].Pen, write < writes.Length ? writes[write] : default);
     }
 
     public ScrollbackRow Unpack()
     {
         var cells = new TerminalCell[Width];
+        var writes = Writes;
         var pen = 0;
         var write = 0;
         for (var column = 0; column < cells.Length; column++)
         {
             if (_pens[pen].End <= column)
                 pen++;
-            if (_writes[write].End <= column)
+            if (write < writes.Length && writes[write].End <= column)
                 write++;
-            cells[column] = Compose(column, _pens[pen], _writes[write]);
+            cells[column] = Compose(column, _pens[pen].Pen, write < writes.Length ? writes[write] : default);
         }
         return new ScrollbackRow(cells, OriginalWidth, Timestamp) { Rendition = Rendition };
     }
 
     public void AddReferences()
     {
-        foreach (ref readonly var pen in _pens.AsSpan())
-            pen.Cell.TrackedHyperlink?.AddRef();
+        foreach (ref readonly var run in _pens.AsSpan())
+            run.Pen.Cell.TrackedHyperlink?.AddRef();
     }
 
     public void ReleaseReferences()
     {
-        foreach (ref readonly var pen in _pens.AsSpan())
-            pen.Cell.TrackedHyperlink?.Release();
+        foreach (ref readonly var run in _pens.AsSpan())
+            run.Pen.Cell.TrackedHyperlink?.Release();
     }
 
-    private TerminalCell Compose(int column, in PenRun pen, in WriteRun write) => pen.Cell with
+    private TerminalCell Compose(int column, Pen pen, in WriteRun write) => pen.Cell with
     {
         Character = CharacterAt(column),
-        Sequence = write.Sequence + (column - write.Start) * write.Step,
+        Sequence = write.Sequence + column * write.Step,
         WrittenAt = write.WrittenAt
     };
 
     private string CharacterAt(int column)
     {
-        if (_ascii is not null)
-            return column < _ascii.Length ? Hex1bTerminal.AsciiGraphemes[_ascii[column]] : Blank;
-        return column < _graphemes!.Length ? _graphemes[column] : Blank;
+        var text = _data.AsSpan(_writesLength);
+        if (column < text.Length)
+        {
+            var value = text[column];
+            return value < MaxGraphemes ? Hex1bTerminal.AsciiGraphemes[value] : _graphemes![value - MaxGraphemes];
+        }
+        return text.IsEmpty && _graphemes is not null && column < _graphemes.Length ? _graphemes[column] : Blank;
+    }
+
+    /// <summary>The look of cells without their text and time of writing. Rows share it.</summary>
+    private sealed class Pen(TerminalCell cell)
+    {
+        public readonly TerminalCell Cell = cell with { Character = Blank, Sequence = 0, WrittenAt = default };
     }
 
     /// <summary>Cells up to <paramref name="End"/> that differ only in text and time of writing.</summary>
-    private readonly record struct PenRun(int End, TerminalCell Cell);
+    private readonly record struct PenRun(int End, Pen Pen);
 
-    /// <summary>Cells written at one time, with sequence numbers that stay the same or go up by one.</summary>
-    private readonly record struct WriteRun(int Start, int End, long Sequence, int Step, DateTimeOffset WrittenAt);
+    /// <summary>
+    /// Cells up to <paramref name="End"/> written at one time. The sequence number is <paramref name="Sequence"/> plus
+    /// the column times <paramref name="Step"/>, which is zero or one. Cells after the last run were never written.
+    /// </summary>
+    private readonly record struct WriteRun(int End, int Step, long Sequence, DateTimeOffset WrittenAt);
 
     /// <summary>
     /// Packs rows with reused working memory. Not thread-safe.
@@ -110,6 +135,15 @@ internal sealed class PackedScrollbackRow
     {
         private readonly List<PenRun> _pens = [];
         private readonly List<WriteRun> _writes = [];
+        private readonly List<string> _graphemes = [];
+
+        // Where a grapheme may stand in _graphemes, by its first character. A wrong guess only stores it once more.
+        private readonly byte[] _graphemeGuesses = new byte[128];
+
+        // The pens used last, by the hash of their look.
+        private readonly Pen?[] _recentPens = new Pen?[256];
+        private PenRun[] _lastPens = [];
+        private bool _hasLink;
 
         /// <summary>Packs <paramref name="cells"/> followed by <paramref name="blankCount"/> blanks.</summary>
         public PackedScrollbackRow Pack(
@@ -123,16 +157,25 @@ internal sealed class PackedScrollbackRow
                 var end = start + 1;
                 while (end < cells.Length && HasSamePen(first, cells[end]))
                     end++;
-                _pens.Add(new PenRun(end, first with { Character = Blank, Sequence = 0, WrittenAt = default }));
+                _pens.Add(new PenRun(end, PenFor(first)));
                 start = end;
             }
             if (blankCount > 0)
             {
-                if (_pens is [.., var last] && HasSamePen(last.Cell, blank))
+                if (_pens is [.., var last] && HasSamePen(last.Pen.Cell, blank))
                     _pens[^1] = last with { End = width };
                 else
-                    _pens.Add(new PenRun(width, blank));
+                    _pens.Add(new PenRun(width, PenFor(blank)));
             }
+            var pens = CollectionsMarshal.AsSpan(_pens);
+            PenRun[] rowPens;
+            // Keeping the array of a row with a link would keep the data of the link after the row is gone.
+            if (_hasLink)
+                rowPens = pens.ToArray();
+            else if (pens.SequenceEqual(_lastPens))
+                rowPens = _lastPens;
+            else
+                rowPens = _lastPens = pens.ToArray();
 
             for (var start = 0; start < cells.Length;)
             {
@@ -143,35 +186,79 @@ internal sealed class PackedScrollbackRow
                        cells[end].Sequence == first.Sequence + (end - start) * step &&
                        cells[end].WrittenAt.EqualsExact(first.WrittenAt))
                     end++;
-                _writes.Add(new WriteRun(start, end, first.Sequence, step, first.WrittenAt));
+                _writes.Add(new WriteRun(end, step, first.Sequence - start * step, first.WrittenAt));
                 start = end;
             }
             if (blankCount > 0)
-                _writes.Add(new WriteRun(cells.Length, width, blank.Sequence, Step: 0, blank.WrittenAt));
+                _writes.Add(new WriteRun(width, Step: 0, blank.Sequence, blank.WrittenAt));
+            while (_writes is [.., { Step: 0, Sequence: 0 } unwritten] && unwritten.WrittenAt.EqualsExact(default))
+                _writes.RemoveAt(_writes.Count - 1);
 
             var text = cells;
             while (text is [.., { Character: Blank }])
                 text = text[..^1];
-            var ascii = PackAscii(text);
+            var writes = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_writes));
+            var length = writes.Length + text.Length;
+            byte[] data = length == 0 ? [] : new byte[length];
+            writes.CopyTo(data);
+            string[]? graphemes = null;
+            if (!TryPackText(text, data.AsSpan(writes.Length)))
+            {
+                data = writes.ToArray();
+                graphemes = CopyGraphemes(text);
+            }
+            else if (_graphemes.Count > 0)
+                graphemes = [.. _graphemes];
+
             var row = new PackedScrollbackRow(
-                width, originalWidth, timestamp, rendition, [.. _pens], [.. _writes],
-                ascii, ascii is null ? CopyGraphemes(text) : null);
+                width, originalWidth, timestamp, rendition, rowPens, data, writes.Length, graphemes);
             _pens.Clear();
             _writes.Clear();
+            _graphemes.Clear();
+            _hasLink = false;
             return row;
         }
 
-        private static byte[]? PackAscii(ReadOnlySpan<TerminalCell> text)
+        private Pen PenFor(in TerminalCell cell)
         {
-            foreach (ref readonly var cell in text)
-                if (cell.Character is not [< '\u0080'])
-                    return null;
-            if (text.IsEmpty)
-                return [];
-            var ascii = new byte[text.Length];
-            for (var column = 0; column < ascii.Length; column++)
-                ascii[column] = (byte)text[column].Character[0];
-            return ascii;
+            // Keeping a linked pen here would keep the data of the link after the last row that shows it is gone.
+            if (cell.TrackedHyperlink is not null)
+            {
+                _hasLink = true;
+                return new Pen(cell);
+            }
+            var hash = HashCode.Combine(ColorKey(cell.Foreground), ColorKey(cell.Background), (int)cell.Attributes);
+            ref var recent = ref _recentPens[hash & (_recentPens.Length - 1)];
+            if (recent is null || !HasSamePen(recent.Cell, cell))
+                recent = new Pen(cell);
+            return recent;
+        }
+
+        private static int ColorKey(in Hex1bColor? color) =>
+            color is { } value ? value.R | value.G << 8 | value.B << 16 | value.AnsiIndex << 24 : -1;
+
+        // Returns false when the row has too many graphemes that are not ASCII for one byte per cell.
+        private bool TryPackText(ReadOnlySpan<TerminalCell> cells, Span<byte> text)
+        {
+            for (var column = 0; column < cells.Length; column++)
+            {
+                var grapheme = cells[column].Character;
+                if (grapheme is [< '\u0080'])
+                {
+                    text[column] = (byte)grapheme[0];
+                    continue;
+                }
+                ref var guess = ref _graphemeGuesses[grapheme is [var first, ..] ? first % _graphemeGuesses.Length : 0];
+                if (guess >= _graphemes.Count || _graphemes[guess] != grapheme)
+                {
+                    if (_graphemes.Count == MaxGraphemes)
+                        return false;
+                    guess = (byte)_graphemes.Count;
+                    _graphemes.Add(grapheme);
+                }
+                text[column] = (byte)(MaxGraphemes + guess);
+            }
+            return true;
         }
 
         private static string[] CopyGraphemes(ReadOnlySpan<TerminalCell> text)
