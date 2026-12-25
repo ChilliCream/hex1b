@@ -33,6 +33,7 @@ internal sealed class Hwt1ViewState
     private Hwt1FindState? _find;
     internal Dictionary<string, TerminalTextAnchor> CustomMarkers { get; } = new(StringComparer.Ordinal);
     internal Hwt1MarkerResult? MarkerResult { get; set; }
+    internal Hwt1ScreenCapture Screen { get; } = new();
 
     internal bool AcceptMarkerRequest(long requestId)
     {

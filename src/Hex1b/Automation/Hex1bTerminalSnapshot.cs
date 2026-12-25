@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Hex1b.Layout;
 
 namespace Hex1b.Automation;
@@ -69,6 +70,7 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
         WorkingDirectory = state.WorkingDirectory;
         CommandMarks = state.CommandMarks;
         ProgramStatus = state.ProgramStatus;
+        ChangedRows = state.ChangedRows;
 
         var scrollbackRows = state.ScrollbackRows;
         ScrollbackLineCount = scrollbackRows.Length;
@@ -169,6 +171,12 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
     /// <inheritdoc />
     public int GetLogicalWidth(int row) => row >= 0 && row < Height ? _logicalWidths[row] : 0;
 
+    /// <summary>
+    /// The rows that may differ from the previous frame of the view whose capture this snapshot borrows, or null
+    /// when the snapshot owns its cells and their hyperlink references.
+    /// </summary>
+    internal bool[]? ChangedRows { get; }
+
     internal bool IsLineSoftWrapped(int row) => row >= 0 && row < Height && _softWrappedRows[row];
 
     private void InitializeRowGeometry(int row, int copiedWidth)
@@ -184,7 +192,8 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
             eraseFrom--;
         for (var column = eraseFrom; column < copiedWidth; column++)
         {
-            _cells[row, column].TrackedHyperlink?.Release();
+            if (ChangedRows is null)
+                _cells[row, column].TrackedHyperlink?.Release();
             _cells[row, column] = TerminalCell.Empty;
         }
     }
@@ -369,6 +378,10 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
         return _cells[y, x];
     }
 
+    /// <summary>The cells of one row, without the copy that <see cref="GetCell"/> makes of each cell.</summary>
+    internal ReadOnlySpan<TerminalCell> GetRow(int row)
+        => MemoryMarshal.CreateReadOnlySpan(ref _cells[row, 0], Width);
+
     /// <summary>
     /// Checks if any placement in the snapshot paints at least one cell.
     /// </summary>
@@ -402,6 +415,8 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        if (ChangedRows is not null)
+            return;
 
         // Release all tracked object references
         for (int y = 0; y < Height; y++)

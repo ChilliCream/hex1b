@@ -15,6 +15,12 @@ internal sealed class TerminalScreenBuffer
     private int[] _written;
     private TerminalCell[] _blanks;
     private readonly LineRendition[] _renditions;
+    // The capture that was next when a screen row last changed. Handing out a writable cell counts as a change.
+    private readonly long[] _rowChanges;
+    private long _nextCapture = 1;
+    // The rows that scrolls moved since the last capture.
+    private int _movedTop = int.MaxValue;
+    private int _movedBottom = -1;
 
     public TerminalScreenBuffer(int width, int height)
     {
@@ -22,6 +28,7 @@ internal sealed class TerminalScreenBuffer
         Height = height;
         _cells = new TerminalCell[height, width];
         _renditions = new LineRendition[height];
+        _rowChanges = new long[height];
         _rowMap = new int[height];
         for (var row = 0; row < height; row++)
             _rowMap[row] = row;
@@ -60,6 +67,7 @@ internal sealed class TerminalScreenBuffer
             var stored = _rowMap[row];
             ref var cell = ref _cells[stored, column];
             _written[stored] = Math.Max(_written[stored], column + 1);
+            _rowChanges[row] = _nextCapture;
             return ref cell;
         }
     }
@@ -68,8 +76,16 @@ internal sealed class TerminalScreenBuffer
     public TerminalCell Peek(int row, int column) => _cells[_rowMap[row], column];
 
     public LineRendition GetRendition(int row) => _renditions[row];
-    public void SetRendition(int row, LineRendition rendition) => _renditions[row] = rendition;
-    public void ResetRenditions() => Array.Clear(_renditions);
+    public void SetRendition(int row, LineRendition rendition)
+    {
+        _renditions[row] = rendition;
+        _rowChanges[row] = _nextCapture;
+    }
+    public void ResetRenditions()
+    {
+        Array.Clear(_renditions);
+        Array.Fill(_rowChanges, _nextCapture);
+    }
     public int LogicalWidth(int row) =>
         _renditions[row] == LineRendition.SingleWidth ? Width : Math.Max(1, Width / 2);
 
@@ -92,6 +108,30 @@ internal sealed class TerminalScreenBuffer
             Array.Copy(_cells, _rowMap[row] * Width, destination, row * Width, Width);
     }
 
+    /// <summary>
+    /// Updates an earlier copy of the cells. Copies only the rows that may have changed since then and sets their
+    /// entries in <paramref name="changed"/>. Every reader keeps its own copy and position.
+    /// </summary>
+    /// <param name="destination">The earlier copy, with the size of this buffer.</param>
+    /// <param name="changed">One entry per row. Entries of rows that are not copied keep their value.</param>
+    /// <param name="since">The result of the previous call for the same copy, or -1 to copy every row.</param>
+    public long CopyChangedRowsTo(TerminalCell[,] destination, bool[] changed, long since)
+    {
+        for (var row = _movedTop; row <= _movedBottom; row++)
+            _rowChanges[row] = _nextCapture;
+        _movedTop = int.MaxValue;
+        _movedBottom = -1;
+        for (var row = 0; row < Height; row++)
+        {
+            // A snapshot erases the unused half of a double-width row in its copy, so that copy is not the original.
+            if (_rowChanges[row] <= since && _renditions[row] == LineRendition.SingleWidth)
+                continue;
+            Array.Copy(_cells, _rowMap[row] * Width, destination, row * Width, Width);
+            changed[row] = true;
+        }
+        return _nextCapture++;
+    }
+
     public Span<TerminalCell> Row(int row) => Row(row, Width);
 
     /// <summary>Returns the first cells of a row for writing.</summary>
@@ -100,6 +140,7 @@ internal sealed class TerminalScreenBuffer
         ArgumentOutOfRangeException.ThrowIfGreaterThan(length, Width);
         var stored = _rowMap[row];
         _written[stored] = Math.Max(_written[stored], length);
+        _rowChanges[row] = _nextCapture;
         return MemoryMarshal.CreateSpan(ref _cells[stored, 0], length);
     }
 
@@ -134,6 +175,8 @@ internal sealed class TerminalScreenBuffer
         _rowMap[to] = recycled;
         _renditions[to] = LineRendition.SingleWidth;
         _isRotated = true;
+        _movedTop = Math.Min(_movedTop, top);
+        _movedBottom = Math.Max(_movedBottom, bottom);
     }
 
     public void CopyRow(int source, int destination, int left, int right)

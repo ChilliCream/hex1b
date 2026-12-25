@@ -62,6 +62,11 @@ internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
     public int Count => _count;
 
     /// <summary>
+    /// The identity of the first retained row, or of the next row to be added when the buffer is empty.
+    /// </summary>
+    internal long FirstRowId => _nextRowId - _count;
+
+    /// <summary>
     /// Whether the last row that left the buffer soft-wraps into the first retained one, or null when unknown.
     /// </summary>
     internal bool? FirstRowContinues { get; set; } = false;

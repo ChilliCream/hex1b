@@ -18,6 +18,9 @@ internal sealed class Hwt1RenderProjection
     private readonly Dictionary<string, (Hwt1RenderImage Image, uint LastUsed, long BudgetBytes)> _images = [];
     private readonly ConditionalWeakTable<byte[], ImageIdentity> _identities = new();
     private Hwt1RenderCell[] _previous = [];
+    private List<Hwt1Hyperlink> _previousHyperlinks = [];
+    // The ChangedRows of the capture that _previous was made from, or null when it was made from other cells.
+    private bool[]? _previousRows;
     private int _columns;
     private int _rows;
     private bool _indexedColors;
@@ -31,6 +34,8 @@ internal sealed class Hwt1RenderProjection
         _images.Clear();
         _identities.Clear();
         _previous = [];
+        _previousHyperlinks = [];
+        _previousRows = null;
     }
 
     public byte[] Encode(Hex1bTerminalSnapshot snapshot, TerminalCapabilities capabilities,
@@ -52,19 +57,38 @@ internal sealed class Hwt1RenderProjection
         Revision = checked(Revision + 1);
         _columns = snapshot.Width;
         _rows = snapshot.Height;
-        var cells = new Hwt1RenderCell[checked(_columns * _rows)];
+        var cellCount = checked(_columns * _rows);
+        if (_previous.Length != cellCount)
+            _previous = new Hwt1RenderCell[cellCount];
         var changed = new List<int>();
         var hyperlinks = new List<Hwt1Hyperlink>();
+        var changedRows = snapshot.ChangedRows;
+        var skipUnchanged = !full && changedRows is not null && ReferenceEquals(changedRows, _previousRows);
+        var previousLink = 0;
+        // Null until all rows are done, because _previous is only partly updated until then. A failed frame can
+        // leave rows in _previous that were never sent. That is safe, because such a failure ends the connection.
+        _previousRows = null;
         for (var y = 0; y < _rows; y++)
         {
+            if (skipUnchanged && !changedRows![y])
+            {
+                while (previousLink < _previousHyperlinks.Count && _previousHyperlinks[previousLink].Row < y)
+                    previousLink++;
+                while (previousLink < _previousHyperlinks.Count && _previousHyperlinks[previousLink].Row == y)
+                    hyperlinks.Add(_previousHyperlinks[previousLink++]);
+                continue;
+            }
             string? linkUri = null;
             var linkStart = 0;
             for (var x = 0; x < _columns; x++)
             {
                 var index = y * _columns + x;
-                cells[index] = ProjectCell(snapshot, x, y, capabilities, indexedColors);
-                if (full || cells[index] != _previous[index])
+                var cell = ProjectCell(snapshot, x, y, capabilities, indexedColors);
+                if (full || cell != _previous[index])
+                {
+                    _previous[index] = cell;
                     changed.Add(index);
+                }
                 var source = snapshot.GetCell(x, y);
                 var uri = source.IsHidden ? null : source.HyperlinkData?.Uri;
                 if (linkUri != uri)
@@ -78,7 +102,10 @@ internal sealed class Hwt1RenderProjection
             if (!string.IsNullOrEmpty(linkUri))
                 hyperlinks.Add(new(y, linkStart, _columns, linkUri));
         }
-        _previous = cells;
+        _previousHyperlinks = hyperlinks;
+        _previousRows = changedRows;
+        if (changedRows is not null)
+            Array.Clear(changedRows);
 
         var newImages = new List<Hwt1RenderImage>();
         var active = new HashSet<string>(StringComparer.Ordinal);
@@ -205,7 +232,7 @@ internal sealed class Hwt1RenderProjection
         writer.Write(changed.Count);
         foreach (var index in changed)
         {
-            var cell = cells[index];
+            var cell = _previous[index];
             var text = Encoding.UTF8.GetBytes(cell.Text);
             if (text.Length > ushort.MaxValue)
                 throw new InvalidDataException("A grapheme exceeds the HWT1 text limit.");
