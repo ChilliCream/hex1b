@@ -389,6 +389,24 @@ public class Hmp1ProtocolOwnershipTests
         }
     }
 
+    [TestMethod]
+    public async Task Attach_BesideBrowserViewInsideSequence_ReceivesWholeSequence()
+    {
+        await using var workload = new QueryWorkload();
+        await using var server = new Hmp1PresentationAdapter(40, 12);
+        await using var producer = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
+            .WithPresentation(server).WithDimensions(40, 12).Build();
+        await using var view = await server.CreateBrowserViewAsync("view", TestContext.Current.CancellationToken);
+        workload.Emit("ready\x1b[2;");
+        await WaitForTextAsync(producer, "ready");
+        var connection = await ConnectAsync(server);
+        await using var handle = connection.Handle;
+        await using var client = connection.Client;
+        workload.Emit("3HDONE");
+        var output = await ReadThroughAsync(client, "DONE");
+        Assert.IsTrue(output.EndsWith("\x1b[2;3HDONE", StringComparison.Ordinal));
+    }
+
     private static async Task WaitForTextAsync(Hex1bTerminal terminal, string text)
     {
         using var snapshot = await new Hex1bTerminalInputSequenceBuilder()
