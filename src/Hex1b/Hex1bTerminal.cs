@@ -164,7 +164,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     // once we can show it's a runtime bug rather than a usage error):
     // https://github.com/mitchdenny/hex1b/issues/353
     private static readonly bool s_inputDecoderIsBroken = OperatingSystem.IsBrowser();
-    private string _incompleteSequenceBuffer = ""; // Buffers incomplete ANSI escape sequences across workload output reads
+    private const int OutputDecodeBufferRetentionLimit = 32 * 1024;
+    private char[] _outputDecodeBuffer = []; // Reused to decode workload output; starts with the incomplete ANSI escape sequence of the previous read
+    private int _incompleteSequenceLength; // Length of that incomplete sequence
     private string _incompleteInputSequenceBuffer = ""; // Buffers incomplete ANSI escape sequences across presentation input reads
     
     // Escape-sequence timeout: channel-based architecture for zero-alloc disambiguation.
@@ -1524,7 +1526,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 if (preTokenizedTokens != null &&
                     !_discardingProgramStatus &&
                     !_dcsByteStreamParser.HasPendingInput &&
-                    string.IsNullOrEmpty(_incompleteSequenceBuffer))
+                    _incompleteSequenceLength == 0)
                 {
                     tokens = NormalizePreTokenizedTokens(preTokenizedTokens);
                 }
@@ -1644,7 +1646,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         // that framing state without carrying any untrusted discarded content.
         var prefix = _discardingProgramStatus
             ? "\x1b]7501;" + new string('x', TerminalProgramStatusCodec.MaximumSequenceBytes - 7 + 1)
-            : _incompleteSequenceBuffer;
+            : new ReadOnlySpan<char>(_outputDecodeBuffer, 0, _incompleteSequenceLength);
         var pendingEscape = _dcsByteStreamParser.HasPendingGroundEscape ||
             _discardingProgramStatus && _discardedProgramStatusEscape;
         var prefixBytes = Encoding.UTF8.GetByteCount(prefix);
@@ -1700,26 +1702,44 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             return;
         }
 
-        var charCount = _utf8Decoder.GetCharCount(data, flushAtBoundary);
-        var chars = new char[charCount];
-        _utf8Decoder.GetChars(data, chars, flushAtBoundary);
+        // Decode behind the incomplete sequence of the previous read. The extra character
+        // is for the ESC that FilterProgramStatusFraming can put back in front of the text.
+        var prefixLength = _incompleteSequenceLength;
+        var capacity = prefixLength + Encoding.UTF8.GetMaxCharCount(data.Length) + 1;
+        if (_outputDecodeBuffer.Length < capacity)
+            Array.Resize(ref _outputDecodeBuffer, Math.Max(capacity, _outputDecodeBuffer.Length * 2));
+        var charCount = _utf8Decoder.GetChars(data, _outputDecodeBuffer.AsSpan(prefixLength), flushAtBoundary);
         TrackPendingUtf8Output(data, flushAtBoundary);
-        var decodedText = new string(chars);
 
-        var text = _incompleteSequenceBuffer + decodedText;
-        _incompleteSequenceBuffer = "";
-        text = FilterProgramStatusFraming(text, flushAtBoundary);
+        // Only an OSC 7501 report or the rest of a discarded one needs the filter.
+        var text = new ReadOnlySpan<char>(_outputDecodeBuffer, 0, prefixLength + charCount);
+        if (_discardingProgramStatus || text.Contains("7501;", StringComparison.Ordinal))
+            text = FilterProgramStatusFraming(text.ToString(), flushAtBoundary);
 
-        var extracted = ExtractIncompleteEscapeSequence(text, recognizeC1Dcs: false);
+        var incompleteStart = FindTrailingIncompleteEscapeSequenceStart(text, recognizeC1Dcs: false);
+        if (incompleteStart < 0)
+            incompleteStart = text.Length;
+        var extracted = (
+            completeText: text[..incompleteStart].ToString(),
+            incompleteSequence: flushAtBoundary ? text[incompleteStart..].ToString() : "");
         if (flushAtBoundary)
         {
             _utf8Decoder.Reset();
             _discardingProgramStatus = false;
             _discardedProgramStatusEscape = false;
+            _incompleteSequenceLength = 0;
         }
         else
         {
-            _incompleteSequenceBuffer = extracted.incompleteSequence;
+            text[incompleteStart..].CopyTo(_outputDecodeBuffer);
+            _incompleteSequenceLength = text.Length - incompleteStart;
+        }
+
+        // Do not keep the memory of an unusually large read or sequence.
+        if (_outputDecodeBuffer.Length > OutputDecodeBufferRetentionLimit &&
+            _incompleteSequenceLength <= _outputDecodeBuffer.Length / 4)
+        {
+            _outputDecodeBuffer = _outputDecodeBuffer[.._incompleteSequenceLength];
         }
 
         if (!string.IsNullOrEmpty(extracted.completeText))
@@ -7371,30 +7391,33 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// Returns (completeText, incompleteSequence) where incompleteSequence
     /// should be prepended to the next chunk of data.
     /// </summary>
-    private static (string completeText, string incompleteSequence) ExtractIncompleteEscapeSequence(
-        string text,
-        bool recognizeC1Dcs = true)
+    private static (string completeText, string incompleteSequence) ExtractIncompleteEscapeSequence(string text)
     {
         if (string.IsNullOrEmpty(text))
             return (text, "");
 
-        var incompleteStart = FindTrailingIncompleteEscapeSequenceStart(text, recognizeC1Dcs);
+        var incompleteStart = FindTrailingIncompleteEscapeSequenceStart(text, recognizeC1Dcs: true);
         return incompleteStart < 0
             ? (text, "")
             : (text[..incompleteStart], text[incompleteStart..]);
     }
 
     private static int FindTrailingIncompleteEscapeSequenceStart(
-        string text,
+        ReadOnlySpan<char> text,
         bool recognizeC1Dcs)
     {
         for (int i = 0; i < text.Length; i++)
         {
-            if (!IsEscapeSequenceIntroducer(text[i], recognizeC1Dcs))
+            // The same characters as in IsEscapeSequenceIntroducer.
+            var offset = recognizeC1Dcs
+                ? text[i..].IndexOfAny("\x1b\x90\x9d\x9f")
+                : text[i..].IndexOfAny('\x1b', '\x9d', '\x9f');
+            if (offset < 0)
             {
-                continue;
+                break;
             }
 
+            i += offset;
             if (TryFindEscapeSequenceEnd(text, i, out var endExclusive))
             {
                 i = endExclusive - 1;
@@ -7410,7 +7433,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private static bool IsEscapeSequenceIntroducer(char c, bool recognizeC1Dcs)
         => c is '\x1b' or '\x9d' or '\x9f' || recognizeC1Dcs && c == '\x90';
 
-    private static bool TryFindEscapeSequenceEnd(string text, int start, out int endExclusive)
+    private static bool TryFindEscapeSequenceEnd(ReadOnlySpan<char> text, int start, out int endExclusive)
     {
         endExclusive = start + 1;
 
@@ -7424,7 +7447,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         };
     }
 
-    private static bool TryFindEscapeSequenceEndAfterEsc(string text, int start, out int endExclusive)
+    private static bool TryFindEscapeSequenceEndAfterEsc(ReadOnlySpan<char> text, int start, out int endExclusive)
     {
         endExclusive = start + 1;
 
@@ -7463,7 +7486,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
     }
 
-    private static bool TryFindCsiTerminator(string text, int start, out int endExclusive)
+    private static bool TryFindCsiTerminator(ReadOnlySpan<char> text, int start, out int endExclusive)
     {
         for (int i = start; i < text.Length; i++)
         {
@@ -7479,7 +7502,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         return false;
     }
 
-    private static bool TryFindStringTerminator(string text, int start, bool allowBellTerminator, out int endExclusive)
+    private static bool TryFindStringTerminator(ReadOnlySpan<char> text, int start, bool allowBellTerminator, out int endExclusive)
     {
         for (int i = start; i < text.Length; i++)
         {
