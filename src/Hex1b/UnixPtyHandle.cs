@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.InteropServices;
 
@@ -28,11 +29,20 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private bool _childReaped;
     private volatile bool _pollerUsed;
     private readonly TaskCompletionSource<int> _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly byte[] _readBuffer = new byte[4096];
+    // Output that the poller thread reads ahead while the terminal applies the previous batch.
+    // The size limits both a batch, which the terminal applies under its lock, and how far a
+    // program can write ahead of a busy terminal.
+    private readonly byte[] _readBuffer = new byte[8 * 1024];
+    private int _readCount;
+    private bool _readRegistered;
+    private bool _readEnded;
+    private volatile bool _readPaused;
+    private TaskCompletionSource? _readChanged;
     
     public int ProcessId => _childPid;
     internal int MasterFileDescriptor => _masterFd;
     internal bool IsDisposedForPoller => _disposed;
+    internal int PollFileDescriptor => _readPaused ? -1 : _masterFd;
 
     public UnixPtyHandle(TimeSpan? startupTimeout = null, int cellPixelWidth = 0, int cellPixelHeight = 0)
         : this(startupTimeout ?? UnixPtyStartupOptions.DefaultTimeout, TimeProvider.System,
@@ -214,78 +224,112 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         return fileName;
     }
     
-    public ValueTask<ReadOnlyMemory<byte>> ReadAsync(CancellationToken ct)
+    public async ValueTask<ReadOnlyMemory<byte>> ReadAsync(CancellationToken ct)
     {
-        if (ct.IsCancellationRequested)
-            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-
-        int fd;
-        lock (_readLock)
-        {
-            fd = _masterFd;
-            if (fd < 0 || _disposed)
-                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-
-            // Non-blocking check avoids bouncing ready PTY data through the background poller.
-            var pollFd = new PollFd { fd = fd, events = POLLIN };
-            int result = poll(ref pollFd, 1, 0);
-            if (result < 0)
-            {
-                if (Marshal.GetLastPInvokeError() != 4) // !EINTR
-                    return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-            }
-            else if (result > 0)
-            {
-                if ((pollFd.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
-                    return ValueTask.FromResult(ReadReadyFdLocked(fd, _readBuffer));
-
-                // POLLNVAL: the descriptor is not open.
-                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-            }
-            else if (!IsChildRunning(_childPid))
-            {
-                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-            }
-
-            _pollerUsed = true;
-        }
-
-        return UnixPtyPoller.Shared.EnqueueReadAsync(this, fd, ct);
+        ReadOnlyMemory<byte> output;
+        while (!TryTakeOutput(ct, out output, out var changed))
+            await changed.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return output;
     }
 
-    internal ReadOnlyMemory<byte> ReadReadyFd(int expectedFd, byte[] buffer)
+    // Takes everything that is buffered. False means that there is nothing yet; changed then
+    // completes on new output, end of output, or disposal.
+    private bool TryTakeOutput(CancellationToken ct, out ReadOnlyMemory<byte> output, [NotNullWhen(false)] out Task? changed)
+    {
+        output = ReadOnlyMemory<byte>.Empty;
+        changed = null;
+        lock (_readLock)
+        {
+            if (ct.IsCancellationRequested || _disposed || _masterFd < 0)
+                return true;
+
+            if (_readCount == 0)
+            {
+                if (_readEnded)
+                    return true;
+
+                if (!_readRegistered)
+                {
+                    _pollerUsed = true;
+                    UnixPtyPoller.Shared.RegisterReader(this);
+                    _readRegistered = true;
+                }
+
+                _readChanged ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                changed = _readChanged.Task;
+                return false;
+            }
+
+            output = _readBuffer.AsSpan(0, _readCount).ToArray();
+            _readCount = 0;
+            if (!_readPaused)
+                return true;
+            _readPaused = false;
+        }
+
+        UnixPtyPoller.Shared.Wake();
+        return true;
+    }
+
+    // Called by the poller thread for a descriptor that is ready. Returns false at end of output.
+    internal bool ReadReadyFd(int expectedFd)
     {
         lock (_readLock)
         {
-            if (_disposed || _masterFd != expectedFd || expectedFd < 0)
-                return ReadOnlyMemory<byte>.Empty;
+            if (_disposed || _masterFd != expectedFd)
+                return false;
 
-            return ReadReadyFdLocked(expectedFd, buffer);
+            nint bytesRead;
+            do
+            {
+                bytesRead = read(expectedFd, ref _readBuffer[_readCount], (nuint)(_readBuffer.Length - _readCount));
+            } while (bytesRead < 0 && Marshal.GetLastPInvokeError() == 4); // EINTR
+
+            if (bytesRead <= 0)
+            {
+                EndOutput();
+                return false;
+            }
+
+            _readCount += (int)bytesRead;
+            _readPaused = _readCount == _readBuffer.Length;
+            NotifyReader();
+            return true;
         }
     }
 
-    internal bool IsChildAliveForRead()
-        => !_disposed && IsChildRunning(_childPid);
-
-    private static ReadOnlyMemory<byte> ReadReadyFdLocked(int fd, byte[] buffer)
+    // Called by the poller thread for a descriptor without output. Ends the output when the
+    // child is gone, even if a process that it started still holds the terminal open.
+    internal bool EndOutputIfChildExited(int expectedFd)
     {
-        while (true)
+        lock (_readLock)
         {
-            nint bytesRead = read(fd, buffer, (nuint)buffer.Length);
-            if (bytesRead < 0)
-            {
-                if (Marshal.GetLastPInvokeError() == 4) // EINTR
-                    continue;
-                return ReadOnlyMemory<byte>.Empty;
-            }
+            if (!_disposed && IsChildRunning(_childPid))
+                return false;
 
-            if (bytesRead == 0)
-                return ReadOnlyMemory<byte>.Empty;
+            // The child can write its last output and exit after the poller looked.
+            var pollFd = new PollFd { fd = expectedFd, events = POLLIN };
+            if (!_disposed && _masterFd == expectedFd && poll(ref pollFd, 1, 0) != 0)
+                return false;
 
-            var resultBuf = new byte[bytesRead];
-            Array.Copy(buffer, resultBuf, (int)bytesRead);
-            return new ReadOnlyMemory<byte>(resultBuf);
+            EndOutput();
+            return true;
         }
+    }
+
+    internal void EndOutput()
+    {
+        lock (_readLock)
+        {
+            _readEnded = true;
+            NotifyReader();
+        }
+    }
+
+    private void NotifyReader()
+    {
+        _readChanged?.TrySetResult();
+        _readChanged = null;
     }
     
     public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
@@ -565,10 +609,11 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
                 pollerUsed = _pollerUsed;
             }
 
-            // Wait for any in-flight non-blocking fast-path read to exit before checking
+            // Complete a waiting read, and wait for any read in flight to exit before checking
             // _pollerUsed again or closing masterFd.
             lock (_readLock)
             {
+                EndOutput();
                 pollerUsed = pollerUsed || _pollerUsed;
             }
 
@@ -611,8 +656,6 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
 
     private const short POLLIN = 0x0001;
     private const short POLLOUT = 0x0004;
-    private const short POLLERR = 0x0008;
-    private const short POLLHUP = 0x0010;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PollFd
@@ -626,7 +669,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private static partial int poll(ref PollFd fds, nuint nfds, int timeoutMs);
 
     [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
-    private static partial nint read(int fd, byte[] buf, nuint count);
+    private static partial nint read(int fd, ref byte buf, nuint count);
 
     [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
     private static partial int KillProcess(int pid, int sig);
