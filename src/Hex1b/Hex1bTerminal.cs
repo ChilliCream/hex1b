@@ -4078,8 +4078,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 }
             }
 
+            // Most characters cannot combine with their neighbors, and their string and width are known.
+            var character = SharedCharacter.At(text, i, _graphemeClusterMode);
             string grapheme;
-            if (_graphemeClusterMode)
+            if (character is not null)
+            {
+                grapheme = character.Text;
+            }
+            else if (_graphemeClusterMode)
             {
                 grapheme = GetGraphemeAt(text, i);
             }
@@ -4096,14 +4102,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             var activeCharset = GetActiveCharset();
             if (activeCharset == '0' && grapheme.Length == 1 && grapheme[0] >= 0x60 && grapheme[0] <= 0x7E)
             {
-                grapheme = MapDecSpecialGraphics(grapheme[0]).ToString();
+                character = SharedCharacter.Get(new Rune(MapDecSpecialGraphics(grapheme[0])));
+                grapheme = character.Text;
             }
-            
-            var graphemeWidth = DisplayWidth.GetGraphemeWidth(grapheme);
-            
+
             // Apply mode 2027 multi-codepoint width adjustment
-            graphemeWidth = AdjustGraphemeWidth(grapheme, graphemeWidth);
-            
+            var graphemeWidth = character?.Width ??
+                AdjustGraphemeWidth(grapheme, DisplayWidth.GetGraphemeWidth(grapheme));
+
             // Retroactive variation selector handling:
             // When VS15 (U+FE0E) or VS16 (U+FE0F) arrives as a standalone character
             // (not part of the same grapheme cluster as the base), modern terminals
@@ -4793,11 +4799,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         if (index >= text.Length)
             return "";
             
-        var enumerator = StringInfo.GetTextElementEnumerator(text, index);
-        if (enumerator.MoveNext())
+        var length = StringInfo.GetNextTextElementLength(text.AsSpan(index));
+        if (length > 0)
         {
-            var grapheme = (string)enumerator.Current;
-            
+            var grapheme = text.AsSpan(index, length);
+
             // Terminal-specific grapheme splitting: .NET's Unicode grapheme clustering
             // gives Fitzpatrick skin tone modifiers (U+1F3FB–1F3FF) the property
             // Grapheme_Cluster_Break=Extend, which causes them to combine with ANY
@@ -4806,28 +4812,25 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             // not a modifier base (e.g., a quote mark, letter, or non-person emoji),
             // the skin tone modifier should be treated as a standalone character.
             // This matches Ghostty, kitty, and other conformant terminals.
-            if (grapheme.EnumerateRunes().Count() > 1)
+            Rune.DecodeFromUtf16(grapheme, out var baseRune, out var baseLength);
+            if (length > baseLength)
             {
-                var runes = grapheme.EnumerateRunes().ToArray();
-                var baseRune = runes[0];
-                
                 // Check if any subsequent rune is a Fitzpatrick modifier
                 // following a non-Emoji_Modifier_Base
-                for (int r = 1; r < runes.Length; r++)
+                var splitLen = baseLength;
+                foreach (var rune in grapheme[baseLength..].EnumerateRunes())
                 {
-                    if (DisplayWidth.IsFitzpatrickModifier(runes[r].Value) &&
+                    if (DisplayWidth.IsFitzpatrickModifier(rune.Value) &&
                         !DisplayWidth.IsEmojiModifierBase(baseRune.Value))
                     {
                         // Split: return only the base character(s) before the modifier.
                         // The modifier will be picked up as its own grapheme on the
                         // next iteration.
-                        int splitLen = 0;
-                        for (int s = 0; s < r; s++)
-                            splitLen += runes[s].Utf16SequenceLength;
-                        return grapheme[..splitLen];
+                        return Surfaces.GraphemeStringCache.Get(grapheme[..splitLen]);
                     }
+                    splitLen += rune.Utf16SequenceLength;
                 }
-                
+
                 // Terminal-specific variation selector splitting: .NET clusters
                 // VS15 (U+FE0E) and VS16 (U+FE0F) with any preceding character,
                 // but terminal emulators process variation selectors retroactively —
@@ -4841,9 +4844,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 //   Keep intact — VS16 is part of a valid emoji sequence.
                 // - VS15 after any base: Split so handler can narrow emoji.
                 //   Non-emoji bases won't be affected (handler is a no-op).
-                if (runes.Length >= 2 && (runes[1].Value == 0xFE0E || runes[1].Value == 0xFE0F))
+                if (grapheme[baseLength] is '\uFE0E' or '\uFE0F')
                 {
-                    bool isVS16 = runes[1].Value == 0xFE0F;
+                    bool isVS16 = grapheme[baseLength] == '\uFE0F';
                     
                     if (isVS16)
                     {
@@ -4851,18 +4854,18 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                         if (!DisplayWidth.HasEmojiProperty(baseRune.Value) &&
                             !DisplayWidth.IsSmpEmoji(baseRune.Value))
                         {
-                            return grapheme[..baseRune.Utf16SequenceLength];
+                            return Surfaces.GraphemeStringCache.Get(grapheme[..baseLength]);
                         }
                     }
                     else
                     {
                         // Always split VS15 for retroactive handling
-                        return grapheme[..baseRune.Utf16SequenceLength];
+                        return Surfaces.GraphemeStringCache.Get(grapheme[..baseLength]);
                     }
                 }
             }
             
-            return grapheme;
+            return Surfaces.GraphemeStringCache.Get(grapheme);
         }
         return text[index].ToString();
     }
