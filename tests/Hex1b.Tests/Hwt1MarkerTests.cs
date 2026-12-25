@@ -1182,6 +1182,31 @@ public class Hwt1MarkerTests
         Assert.AreEqual(0, Capture(terminal, view).Markers.Length);
     }
 
+    [TestMethod]
+    public async Task Markers_RepeatedCapturesDuringScrolling_FollowTheirRows()
+    {
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(new Hex1bAppWorkloadAdapter()).WithHeadless()
+            .WithDimensions(10, 4).WithScrollback(12).Build();
+        var view = new Hwt1ViewState();
+        for (var step = 0; step < 40; step++)
+        {
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b]133;C\a{Letter(step)}\r\n" +
+                string.Concat(Enumerable.Repeat("-\r\n", step % 4))));
+            if (step == 25)
+                terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[3J"));
+            if (step == 30)
+                terminal.Resize(12, 5);
+            if (step % 3 == 1)
+                continue;
+            foreach (var marker in Capture(terminal, view).Markers)
+                AssertMarkerText(terminal, marker, Letter(int.Parse(marker.Id["command:".Length..]) - 1));
+        }
+        Assert.IsGreaterThan(1, Capture(terminal, view).Markers.Length);
+
+        static string Letter(int step) => ((char)('A' + step % 26)).ToString();
+    }
+
     private static Hwt1History Capture(Hex1bTerminal terminal, Hwt1ViewState view)
     {
         Assert.IsTrue(terminal.TryCaptureBrowserSnapshot(view, out var snapshot, out var history, out _, out _));

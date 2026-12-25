@@ -9,6 +9,7 @@ public sealed partial class Hex1bTerminal
     private long _textGeneration = 1;
     private long _nextTextRowId;
     private long[] _textScreenRowIds = [];
+    private readonly Dictionary<long, long> _knownTextRows = [];
 
     internal event Action? PresentationInvalidated;
 
@@ -31,6 +32,7 @@ public sealed partial class Hex1bTerminal
     {
         _textGeneration = checked(_textGeneration + 1);
         _textScreenRowIds = [];
+        _knownTextRows.Clear();
         // The alternate screen shows no history. The main screen finds its rows unchanged when it returns.
         if (!_inAlternateScreen)
             _scrollbackBuffer?.ResetTextRowIds();
@@ -87,7 +89,8 @@ public sealed partial class Hex1bTerminal
                 _scrollbackBuffer!.GetEntryAt(row).Packed.Rendition,
             row => row >= historyCount ? _screenBuffer.Peek(row - historyCount, _width - 1).IsSoftWrap :
                 _scrollbackBuffer!.GetEntryAt(row).Packed.IsSoftWrapped,
-            _inAlternateScreen ? null : _scrollbackBuffer?.FirstRowContinues);
+            _inAlternateScreen ? null : _scrollbackBuffer?.FirstRowContinues,
+            _inAlternateScreen ? 0 : _scrollbackBuffer?.FirstRowId ?? 0, _knownTextRows);
     }
 
     internal void HandleBrowserHistoryMessage(Hwt1ViewState view, JsonElement command)
@@ -131,11 +134,11 @@ public sealed partial class Hex1bTerminal
             remoteState = _hmp1State;
             var buffer = GetTextBuffer();
             history = view.Capture(buffer) with { Markers = CaptureMarkers(view, buffer) };
-            snapshot = history.Following
-                ? CreateSnapshot()
-                : new Hex1bTerminalSnapshot(this,
-                    CaptureSnapshotState(0, ScrollbackWidth.CurrentTerminal, history.Top),
-                    ScrollbackWidth.CurrentTerminal, TerminalCell.Empty);
+            snapshot = new Hex1bTerminalSnapshot(this,
+                history.Following
+                    ? CaptureSnapshotState(0, ScrollbackWidth.CurrentTerminal, screenCapture: view.Screen)
+                    : CaptureSnapshotState(0, ScrollbackWidth.CurrentTerminal, history.Top),
+                ScrollbackWidth.CurrentTerminal, TerminalCell.Empty);
             return true;
         }
     }
