@@ -122,6 +122,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly TaskCompletionSource<(string PumpName, Exception Error)> _pumpFaultTcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _writeSequence; // Monotonically increasing write order counter
+    private DateTimeOffset _outputTime; // Read once per batch of tokens, for all cells and rows that the batch writes
     private long _outputBytesRead;
     private Hmp1TerminalState? _hmp1State;
     private SemaphoreSlim? _hmp1OutputStateLock;
@@ -2829,9 +2830,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             var firstRowContinues = _scrollbackBuffer.FirstRowContinues;
             _scrollbackBuffer.Clear();
             _scrollbackBuffer.FirstRowContinues = firstRowContinues;
+            var timestamp = _timeProvider.GetUtcNow();
             foreach (var sbRow in result.ScrollbackRows)
             {
-                _scrollbackBuffer.PushWithIdentity(sbRow.Cells, sbRow.OriginalWidth, _timeProvider.GetUtcNow(), sbRow.Rendition);
+                _scrollbackBuffer.PushWithIdentity(sbRow.Cells, sbRow.OriginalWidth, timestamp, sbRow.Rendition);
             }
 
             replacement = new ScrollbackReplacementResult(
@@ -3189,6 +3191,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 return;
 
             using var application = new CaptureApplication(this);
+            _outputTime = _timeProvider.GetUtcNow();
             foreach (var token in tokens)
             {
                 if (_disposed)
@@ -3238,6 +3241,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 return [];
 
             using var application = new CaptureApplication(this);
+            _outputTime = _timeProvider.GetUtcNow();
             // Capture publication uses the successfully applied prefix, not the input batch.
             collectImpacts |= _captures is not null;
             var result = new List<AppliedToken>(collectImpacts ? tokens.Count : 0);
@@ -5638,15 +5642,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private long CaptureRowToScrollback(int row)
     {
         var cells = _screenBuffer.WrittenCells(row, out var blank);
-        var timestamp = _timeProvider.GetUtcNow();
         EnsureTextRows();
         var textRowId = _textScreenRowIds[row];
         var push = _scrollbackBuffer!.PushWithIdentity(
-            cells, _width - cells.Length, blank, _width, timestamp, _screenBuffer.GetRendition(row));
+            cells, _width - cells.Length, blank, _width, _outputTime, _screenBuffer.GetRendition(row));
         _textHistoryRowIds[push.RowId] = textRowId;
         RetainTextAnchorsInHistory(textRowId);
         _scrollbackCallback?.Invoke(
-            new ScrollbackRowEventArgs(this, _screenBuffer.Row(row).ToArray(), _width, timestamp));
+            new ScrollbackRowEventArgs(this, _screenBuffer.Row(row).ToArray(), _width, _outputTime));
         return push.RowId;
     }
 
@@ -6346,7 +6349,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         // glyph cells for text-grid compatibility; the placement (not the
         // cell) now owns the raster reference.
         var sequence = ++_writeSequence;
-        var writtenAt = _timeProvider.GetUtcNow();
+        var writtenAt = _outputTime;
 
         // Only the visible intersection is walked. A placement may declare an
         // enormous extent (a geometry-only frame can declare hundreds of millions of

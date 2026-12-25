@@ -150,7 +150,7 @@ public sealed partial class Hex1bTerminal
             SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
 
         var sequence = ++_writeSequence;
-        var writtenAt = _timeProvider.GetUtcNow();
+        var writtenAt = _outputTime;
         var attributes = source.HasValue ? source.Value.Attributes :
             _cursorProtected ? _currentAttributes | CellAttributes.Protected : _currentAttributes;
         hyperlink?.AddRef();
