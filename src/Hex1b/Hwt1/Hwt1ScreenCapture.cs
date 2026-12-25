@@ -5,7 +5,8 @@ namespace Hex1b;
 /// </summary>
 /// <remarks>
 /// A snapshot of these cells borrows them until the next capture. The cells own no references to their hyperlinks,
-/// because the link data that a frame reads stays valid without them.
+/// because the link data that a frame reads stays valid without them. Exactly one projection may read the captures
+/// of a view, because it clears <see cref="ChangedRows"/>.
 /// </remarks>
 internal sealed class Hwt1ScreenCapture
 {

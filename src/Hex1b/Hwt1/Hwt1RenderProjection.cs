@@ -65,7 +65,8 @@ internal sealed class Hwt1RenderProjection
         var changedRows = snapshot.ChangedRows;
         var skipUnchanged = !full && changedRows is not null && ReferenceEquals(changedRows, _previousRows);
         var previousLink = 0;
-        // Set again only after all rows are done, so that a failed frame leaves no row to skip.
+        // Null until all rows are done, because _previous is only partly updated until then. A failed frame can
+        // leave rows in _previous that were never sent. That is safe, because such a failure ends the connection.
         _previousRows = null;
         for (var y = 0; y < _rows; y++)
         {
