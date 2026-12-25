@@ -226,6 +226,10 @@ internal sealed partial class UnixPtyPoller
 
                     if ((!open || (revents & POLLHUP) != 0) && owner.TryPollExitNonBlocking())
                         RemoveExitWatcher(owner);
+
+                    // A process started by the child can print so often that every check finds output.
+                    if (open && checkChildLiveness && owner.EndOutputIfChildExited(fd))
+                        RemoveReader(owner);
                 }
                 else if ((revents & POLLNVAL) != 0)
                 {

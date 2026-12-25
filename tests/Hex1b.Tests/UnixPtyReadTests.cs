@@ -247,6 +247,30 @@ public class UnixPtyReadTests
     }
 
     [TestMethod]
+    public async Task ReadOutputAsync_ChildExitWhileItsProcessKeepsPrinting_ReturnsEof()
+    {
+        // The process stops by itself after at least 10 seconds, or when the terminal is closed.
+        var process = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", "trap '' HUP; (i=0; while [ \"$i\" -lt 500 ] && printf tick; " +
+                "do sleep 0.02; i=$((i+1)); done) & exit 0"]);
+        using var cancellation = new CancellationTokenSource(Deadline);
+        try
+        {
+            await process.StartAsync(cancellation.Token).WaitAsync(Deadline);
+            // Reap while reading: on macOS the child cannot finish its exit before its output is read.
+            var exit = Task.Run(() => process.WaitForExitAsync(cancellation.Token));
+            // A canceled read is empty too, so the time limit must not cancel the reads.
+            await DrainAsync(process, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(0, await exit.WaitAsync(Deadline));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await DisposeAsync(process);
+        }
+    }
+
+    [TestMethod]
     public async Task ReadOutputAsync_EmptyChildExit_RepeatedReadsReturnPromptEof()
     {
         for (var iteration = 0; iteration < 10; iteration++)

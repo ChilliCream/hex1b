@@ -298,8 +298,8 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         }
     }
 
-    // Called by the poller thread for a descriptor without output. Ends the output when the
-    // child is gone, even if a process that it started still holds the terminal open.
+    // Called by the poller thread. Ends the output when the child is gone and nothing is left
+    // to read, even if a process that it started still holds the terminal open.
     internal bool EndOutputIfChildExited(int expectedFd)
     {
         lock (_readLock)
