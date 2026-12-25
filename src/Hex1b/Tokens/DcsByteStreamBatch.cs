@@ -4,11 +4,19 @@ using Hex1b.Sixel;
 
 namespace Hex1b.Tokens;
 
-internal sealed record DcsByteStreamBatch(
-    ReadOnlyMemory<byte> TextBytes,
-    IReadOnlyList<DcsFrameBoundary> Frames)
+/// <summary>
+/// The text and the DCS frames of one chunk. The text can be a slice of the processed input,
+/// so this is a ref struct: it cannot be kept after the owner reuses that input.
+/// </summary>
+internal readonly ref struct DcsByteStreamBatch(
+    ReadOnlySpan<byte> textBytes,
+    IReadOnlyList<DcsFrameBoundary> frames)
 {
-    public static DcsByteStreamBatch Empty { get; } = new(
-        ReadOnlyMemory<byte>.Empty,
+    public static DcsByteStreamBatch Empty => new(
+        ReadOnlySpan<byte>.Empty,
         Array.Empty<DcsFrameBoundary>());
+
+    public ReadOnlySpan<byte> TextBytes { get; } = textBytes;
+
+    public IReadOnlyList<DcsFrameBoundary> Frames { get; } = frames;
 }

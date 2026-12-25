@@ -196,7 +196,7 @@ public class DcsByteStreamParserTests
 
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.IsLessThan(128 * 1024, allocated);
-        Assert.AreEqual("X", Encoding.ASCII.GetString(batch.TextBytes.Span));
+        Assert.AreEqual("X", Encoding.ASCII.GetString(batch.TextBytes));
         var frame = TestSeq.Single(batch.Frames).Frame;
         Assert.IsTrue(frame.RetentionLimitExceeded);
         Assert.AreEqual(32, frame.RetainedContent.Length);
@@ -242,6 +242,157 @@ public class DcsByteStreamParserTests
         }
     }
 
+    [TestMethod]
+    [DataRow("plain text\r\n", 0, 12)]
+    [DataRow("\x1b[31mred\x1b[0m \u2550\u2510", 0, 19)]
+    [DataRow("held\x1b", 0, 4)]
+    [DataRow("\x1bPq@\x1b\\after", 6, 5)]
+    [DataRow("before\x1bPq@\x1b\\", 0, 6)]
+    public void Process_ContiguousText_ReturnsSliceOfInput(string input, int start, int length)
+    {
+        var bytes = Encoding.UTF8.GetBytes(input);
+
+        var batch = new DcsByteStreamParser().Process(bytes);
+
+        Assert.AreEqual(length, batch.TextBytes.Length);
+        Assert.IsTrue(batch.TextBytes.Overlaps(bytes, out var offset));
+        Assert.AreEqual(start, -offset);
+    }
+
+    [TestMethod]
+    public void Process_RandomControlAndUtf8Fragments_MatchByteWiseFraming()
+    {
+        byte[][] fragments =
+        [
+            "text that is long enough to fill every vector register of the search at least once"u8.ToArray(),
+            "P"u8.ToArray(),
+            "\\"u8.ToArray(),
+            "\x1b"u8.ToArray(),
+            "\x1b[1m"u8.ToArray(),
+            "\u2550"u8.ToArray(),
+            "\U0001F410"u8.ToArray(),
+            [0x18],
+            [0x80],
+            [0x90],
+            [0x9c],
+            [0xc2],
+            [0xe2],
+            [0xf0],
+            [0xff],
+        ];
+        var random = new Random(1990);
+
+        for (var run = 0; run < 500; run++)
+        {
+            var bytes = Enumerable.Range(0, random.Next(1, 24))
+                .SelectMany(_ => fragments[random.Next(fragments.Length)])
+                .ToArray();
+            var expected = FrameByteWise(bytes);
+
+            foreach (var maximumChunkLength in new[] { 1, 4, 100, int.MaxValue })
+            {
+                var message = $"run {run}, chunks up to {maximumChunkLength}: {Convert.ToHexString(bytes)}";
+                var parser = new DcsByteStreamParser();
+                var observation = new ParserObservation();
+                var offset = 0;
+                while (offset < bytes.Length)
+                {
+                    var length = maximumChunkLength == int.MaxValue
+                        ? bytes.Length
+                        : Math.Min(random.Next(1, maximumChunkLength + 1), bytes.Length - offset);
+                    // Each chunk has its own buffer that is overwritten afterwards, like a pooled one.
+                    var chunk = bytes.AsSpan(offset, length).ToArray();
+                    observation.Add(parser.Process(chunk));
+                    Array.Fill(chunk, (byte)'#');
+                    offset += length;
+                }
+                observation.Add(parser.Complete());
+
+                TestSeq.AreEqual(expected.Text, observation.Text, message);
+                TestSeq.AreEqual(expected.FrameOffsets, observation.FrameOffsets, message);
+                TestSeq.AreEqual(
+                    expected.FrameContents.Select(content => Convert.ToHexString(content.ToArray())),
+                    observation.Frames.Select(frame => Convert.ToHexString(frame.RetainedContent.Span)),
+                    message);
+            }
+        }
+    }
+
+    /// <summary>Frames the bytes one at a time, as the reference for the bulk search of the parser.</summary>
+    private static (List<byte> Text, List<int> FrameOffsets, List<List<byte>> FrameContents) FrameByteWise(
+        byte[] bytes)
+    {
+        var text = new List<byte>();
+        var frameOffsets = new List<int>();
+        var frameContents = new List<List<byte>>();
+        List<byte>? content = null;
+        var escape = false;
+        var continuationBytes = 0;
+
+        foreach (var value in bytes)
+        {
+            if (escape)
+            {
+                escape = false;
+                if (content is null && value == (byte)'P')
+                {
+                    content = [];
+                    continue;
+                }
+                if (content is not null && value == (byte)'\\')
+                {
+                    CompleteFrame();
+                    continue;
+                }
+                (content ?? text).Add(0x1b);
+            }
+
+            if (content is not null)
+            {
+                if (value == 0x1b)
+                    escape = true;
+                else if (value is 0x18 or 0x1a or 0x9c)
+                    CompleteFrame();
+                else
+                    content.Add(value);
+            }
+            else if (continuationBytes > 0 && value is >= 0x80 and <= 0xbf)
+            {
+                continuationBytes--;
+                text.Add(value);
+            }
+            else
+            {
+                continuationBytes = value switch
+                {
+                    >= 0xc2 and <= 0xdf => 1,
+                    >= 0xe0 and <= 0xef => 2,
+                    >= 0xf0 and <= 0xf4 => 3,
+                    _ => 0,
+                };
+                if (value == 0x1b)
+                    escape = true;
+                else if (value == 0x90)
+                    content = [];
+                else
+                    text.Add(value);
+            }
+        }
+
+        if (escape)
+            (content ?? text).Add(0x1b);
+        if (content is not null)
+            CompleteFrame();
+        return (text, frameOffsets, frameContents);
+
+        void CompleteFrame()
+        {
+            frameOffsets.Add(text.Count);
+            frameContents.Add(content!);
+            content = null;
+        }
+    }
+
     private static ParserObservation Parse(ReadOnlySpan<byte> bytes)
     {
         var parser = new DcsByteStreamParser();
@@ -278,10 +429,12 @@ public class DcsByteStreamParserTests
     {
         public List<byte> Text { get; } = [];
         public List<DcsFrame> Frames { get; } = [];
+        public List<int> FrameOffsets { get; } = [];
 
         public void Add(DcsByteStreamBatch batch)
         {
-            Text.AddRange(batch.TextBytes.Span);
+            FrameOffsets.AddRange(batch.Frames.Select(boundary => Text.Count + boundary.TextByteOffset));
+            Text.AddRange(batch.TextBytes);
             Frames.AddRange(batch.Frames.Select(boundary => boundary.Frame));
         }
     }

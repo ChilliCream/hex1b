@@ -1667,7 +1667,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         foreach (var boundary in batch.Frames)
         {
             AppendDecodedTokens(
-                batch.TextBytes.Span[textOffset..boundary.TextByteOffset],
+                batch.TextBytes[textOffset..boundary.TextByteOffset],
                 tokens,
                 flushAtBoundary: true);
             textOffset = boundary.TextByteOffset;
@@ -1686,7 +1686,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             framedDcs.Add(token, frame);
         }
 
-        AppendDecodedTokens(batch.TextBytes.Span[textOffset..], tokens);
+        AppendDecodedTokens(batch.TextBytes[textOffset..], tokens);
         return new RawOutputTokenization(tokens, framedDcs);
     }
 
