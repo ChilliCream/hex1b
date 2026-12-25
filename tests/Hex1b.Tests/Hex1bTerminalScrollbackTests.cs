@@ -1,5 +1,7 @@
 using Hex1b.Automation;
+using Hex1b.Reflow;
 using Hex1b.Tokens;
+using Microsoft.Extensions.Time.Testing;
 
 namespace Hex1b.Tests;
 
@@ -392,5 +394,92 @@ public class Hex1bTerminalScrollbackTests
         // of the scroll region and must remain completely blank/untouched.
         Assert.AreEqual(" ", snapshot.GetCell(0, 3).Character);
         Assert.AreEqual(" ", snapshot.GetCell(0, 4).Character);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Output_InOneBatch_HasOneTime(bool withImpacts)
+    {
+        var scrolled = new List<DateTimeOffset>();
+        using var terminal = CreateTickingTerminal(callback: args => scrolled.Add(args.Timestamp));
+
+        // Separate runs, wide text, a wrapped line, a repeated character, scrolling and an image.
+        Apply(terminal,
+            "one \x1b[31mtwo\x1b[0m \u754c\r\nwrapped line\r\nx\x1b[3b\r\nfour\r\nfive" +
+            "\x1bPq#0;2;100;0;0#0~~~~~~\x1b\\", withImpacts);
+
+        var time = TestSeq.Single(WriteTimes(terminal));
+        Assert.AreEqual(time, TestSeq.Single(scrolled.Distinct()));
+        Assert.AreEqual(time, TestSeq.Single(terminal.Scrollback!.GetLines(100).Select(row => row.Timestamp).Distinct()));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Output_InTheNextBatch_HasALaterTime(bool withImpacts)
+    {
+        using var terminal = CreateTickingTerminal();
+        Apply(terminal, "first\r\nfirst", !withImpacts);
+        var first = TestSeq.Single(WriteTimes(terminal));
+
+        Apply(terminal, "+\r\n\r\n", withImpacts);
+
+        var row = TestSeq.Single(terminal.Scrollback!.GetLines(100));
+        Assert.AreEqual(first, row.Cells[0].WrittenAt);
+        Assert.IsGreaterThan(first, row.Timestamp);
+        var cells = terminal.GetScreenBufferSnapshot().Buffer;
+        Assert.AreEqual(first, cells[0, 4].WrittenAt);
+        Assert.AreEqual(row.Timestamp, cells[0, 5].WrittenAt);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ResizeWithReflow_GivesHistoryTheTimeOfTheResize(bool thirdParty)
+    {
+        using var terminal = CreateTickingTerminal(
+            thirdParty ? new ThirdPartyReflowProvider() : AlacrittyReflowStrategy.Instance);
+        Apply(terminal, "0123456789abcdefghij\r\nb\r\nc\r\nd", withImpacts: false);
+        var written = TestSeq.Single(WriteTimes(terminal));
+
+        terminal.Resize(5, 3);
+
+        var resized = TestSeq.Single(terminal.Scrollback!.GetLines(100).Select(row => row.Timestamp).Distinct());
+        Assert.IsGreaterThan(written, resized);
+        Assert.AreEqual(written, TestSeq.Single(WriteTimes(terminal)));
+    }
+
+    // Every read of the clock returns a later time.
+    private static Hex1bTerminal CreateTickingTerminal(
+        ITerminalReflowProvider? reflow = null, Action<ScrollbackRowEventArgs>? callback = null) =>
+        Hex1bTerminal.CreateBuilder()
+            .WithWorkload(new Hex1bAppWorkloadAdapter())
+            .WithHeadless()
+            .WithDimensions(10, 3)
+            .WithReflow(reflow ?? AlacrittyReflowStrategy.Instance)
+            .WithScrollback(100, callback)
+            .WithTimeProvider(new FakeTimeProvider { AutoAdvanceAmount = TimeSpan.FromSeconds(1) })
+            .Build();
+
+    private static void Apply(Hex1bTerminal terminal, string output, bool withImpacts)
+    {
+        var tokens = AnsiTokenizer.Tokenize(output);
+        if (withImpacts)
+            terminal.ApplyTokensWithImpacts(tokens);
+        else
+            terminal.ApplyTokens(tokens);
+    }
+
+    private static DateTimeOffset[] WriteTimes(Hex1bTerminal terminal) =>
+        [.. terminal.Scrollback!.GetLines(100).SelectMany(row => row.Cells)
+            .Concat(terminal.GetScreenBufferSnapshot().Buffer.Cast<TerminalCell>())
+            .Where(cell => cell.Sequence != 0).Select(cell => cell.WrittenAt).Distinct()];
+
+    private sealed class ThirdPartyReflowProvider : ITerminalReflowProvider
+    {
+        public bool ShouldClearSoftWrapOnAbsolutePosition => false;
+
+        public ReflowResult Reflow(ReflowContext context) => AlacrittyReflowStrategy.Instance.Reflow(context);
     }
 }

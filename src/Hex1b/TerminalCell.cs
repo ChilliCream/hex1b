@@ -10,7 +10,7 @@ namespace Hex1b;
 /// <param name="Background">The background color, or null for default.</param>
 /// <param name="Attributes">Text styling attributes (bold, italic, etc.).</param>
 /// <param name="Sequence">The write order of this cell. Higher values were written later. Used for z-ordering during rendering.</param>
-/// <param name="WrittenAt">The timestamp when this cell was written. Useful for debugging and future animation features.</param>
+/// <param name="WrittenAt">The timestamp when this cell was written, the same for all cells that one batch of output writes. Useful for debugging and future animation features.</param>
 /// <param name="TrackedHyperlink">Optional tracked reference to hyperlink data associated with this cell.</param>
 /// <param name="UnderlineColor">The underline color (SGR 58), or null to use the foreground color.</param>
 /// <param name="UnderlineStyle">The underline style (SGR 4:x). Defaults to <see cref="Hex1b.UnderlineStyle.None"/>.</param>
