@@ -50,6 +50,61 @@ public class AnsiTokenizerTests
         Assert.AreEqual("Hello 👨‍👩‍👧 World", textToken.Text);
     }
 
+    [TestMethod]
+    public void Tokenize_NonAsciiAndUnhandledControlCharacters_StayInOneTextToken()
+    {
+        string[] texts =
+        [
+            "\u2588\u2593 \u00fc\u00b7x\u754c",   // ASCII and non-ASCII in turns
+            "e\u0301\U0001f469\u200d\U0001f4bb!", // Combining mark and joined emoji
+            "a\u0007\u0301\0\u007f\u0085\u00a0b", // Control characters without a token of their own
+            "a\u009d\u0301b\u0090c\u009fd",       // C1 introducers without a terminator
+            "a\ud83d\u00fc\udc69",                // Unpaired surrogates
+        ];
+
+        foreach (var text in texts)
+        {
+            var result = AnsiTokenizer.Tokenize($"{text}\n{text}\x1b[1m{text}");
+
+            TestSeq.Collection(result,
+                t => Assert.AreEqual(text, TestSeq.IsType<TextToken>(t).Text),
+                t => Assert.AreSame(ControlCharacterToken.LineFeed, t),
+                t => Assert.AreEqual(text, TestSeq.IsType<TextToken>(t).Text),
+                t => TestSeq.IsType<SgrToken>(t),
+                t => Assert.AreEqual(text, TestSeq.IsType<TextToken>(t).Text));
+        }
+    }
+
+    [TestMethod]
+    public void Tokenize_C1IntroducerInNonAsciiText_StartsSequence()
+    {
+        var result = AnsiTokenizer.Tokenize("\u754c\u009d2;t\u009c\u754c\u009fGa=q\u009c\u754c\u0090q\u009c\u754c");
+
+        TestSeq.Collection(result,
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text),
+            t => TestSeq.IsType<OscToken>(t),
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text),
+            t => TestSeq.IsType<KgpToken>(t),
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text),
+            t => TestSeq.IsType<DcsToken>(t),
+            t => Assert.AreEqual("\u754c", TestSeq.IsType<TextToken>(t).Text));
+    }
+
+    [TestMethod]
+    public void TokenizeWithoutDcs_ListWithTokens_AppendsToList()
+    {
+        List<AnsiToken> tokens = [ControlCharacterToken.Tab];
+
+        AnsiTokenizer.TokenizeWithoutDcs("a\n", tokens);
+        AnsiTokenizer.TokenizeWithoutDcs("b", tokens);
+
+        TestSeq.Collection(tokens,
+            t => Assert.AreSame(ControlCharacterToken.Tab, t),
+            t => Assert.AreEqual("a", TestSeq.IsType<TextToken>(t).Text),
+            t => Assert.AreSame(ControlCharacterToken.LineFeed, t),
+            t => Assert.AreEqual("b", TestSeq.IsType<TextToken>(t).Text));
+    }
+
     #endregion
 
     #region Control Character Tests

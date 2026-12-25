@@ -1,5 +1,3 @@
-using System.Globalization;
-
 namespace Hex1b.Tokens;
 
 /// <summary>
@@ -18,29 +16,35 @@ public static class AnsiTokenizer
     /// </summary>
     /// <param name="text">The text to tokenize, which may contain ANSI escape sequences.</param>
     /// <returns>A read-only list of tokens representing the parsed text.</returns>
-    public static IReadOnlyList<AnsiToken> Tokenize(string text) =>
-        Tokenize(text, s_defaultOptions);
-
-    internal static IReadOnlyList<AnsiToken> TokenizeWithoutDcs(string text) =>
-        Tokenize(text, s_withoutDcsOptions);
-
-    private static IReadOnlyList<AnsiToken> Tokenize(string text, TokenizerOptions options)
+    public static IReadOnlyList<AnsiToken> Tokenize(string text)
     {
         if (string.IsNullOrEmpty(text))
             return [];
 
         var tokens = new List<AnsiToken>();
+        Tokenize(text, s_defaultOptions, tokens);
+        return tokens;
+    }
+
+    /// <summary>
+    /// Appends the tokens of the given text to <paramref name="tokens"/>, without recognizing DCS sequences.
+    /// </summary>
+    internal static void TokenizeWithoutDcs(string text, List<AnsiToken> tokens) =>
+        Tokenize(text, s_withoutDcsOptions, tokens);
+
+    private static void Tokenize(string text, TokenizerOptions options, List<AnsiToken> tokens)
+    {
         int i = 0;
         int textStart = -1;
 
         while (i < text.Length)
         {
-            var plainLength = PlainAsciiLength(text, i);
-            if (plainLength > 0)
+            var textLength = ControlFreeLength(text, i);
+            if (textLength > 0)
             {
                 if (textStart < 0)
                     textStart = i;
-                i += plainLength;
+                i += textLength;
                 continue;
             }
 
@@ -264,20 +268,15 @@ public static class AnsiTokenizer
             }
             else
             {
-                // Regular text - track start position for batching
+                // A control character without a token of its own stays part of the text
                 if (textStart < 0)
                     textStart = i;
-
-                // Advance by grapheme cluster
-                var grapheme = GetGraphemeAt(text, i);
-                i += grapheme.Length;
+                i++;
             }
         }
 
         // Flush any remaining text
         FlushTextToken(text, ref textStart, i, tokens);
-
-        return tokens;
     }
 
     private static void FlushTextToken(string text, ref int textStart, int currentPos, List<AnsiToken> tokens)
@@ -1221,19 +1220,29 @@ public static class AnsiTokenizer
     }
 
     /// <summary>
-    /// Gets the grapheme cluster starting at the given position in the text.
+    /// Gets the length of the text before the next C0, DEL or C1 control character. Only these
+    /// start a sequence, and no grapheme cluster spans one, so the text needs no segmentation.
     /// </summary>
-    private static string GetGraphemeAt(string text, int index)
+    private static int ControlFreeLength(string text, int index)
     {
-        if (index >= text.Length)
-            return "";
-
-        var enumerator = StringInfo.GetTextElementEnumerator(text, index);
-        if (enumerator.MoveNext())
+        var rest = text.AsSpan(index);
+        var length = 0;
+        while (length < rest.Length)
         {
-            return (string)enumerator.Current;
+            var next = rest[length..];
+            int run;
+            if (next[0] is >= ' ' and <= '~')
+                run = next.IndexOfAnyExceptInRange(' ', '~');
+            else if (next[0] >= '\u00a0')
+                run = next.IndexOfAnyExceptInRange('\u00a0', '\uffff');
+            else
+                break;
+
+            if (run < 0)
+                return rest.Length;
+            length += run;
         }
-        return text[index].ToString();
+        return length;
     }
 
     private sealed class TokenizerOptions

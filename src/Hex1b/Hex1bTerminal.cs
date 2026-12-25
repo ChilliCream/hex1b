@@ -133,6 +133,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder(); // Handles incomplete UTF-8 sequences across workload output reads
     private readonly byte[] _pendingUtf8Output = new byte[3];
     private int _pendingUtf8OutputLength;
+    private const int MaximumRetainedRawOutputTokens = 8192; // 64 KB of references, below the large object heap
+    private readonly List<AnsiToken> _rawOutputTokens = []; // Tokens of the current raw output read, only used by the output pump
     private readonly Decoder _inputUtf8Decoder = Encoding.UTF8.GetDecoder(); // Handles incomplete UTF-8 sequences across presentation input reads
     private readonly DcsByteStreamParser _dcsByteStreamParser;
     private List<TerminalGraphicsImpact>? _currentGraphicsImpacts;
@@ -1602,6 +1604,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     Hmp1ReplayProgramStatusState = null;
                     Hmp1ReplayScrollbackState = null;
                     Hmp1ReplayCommandMarkState = null;
+                    // Release the tokens of this read, which can hold large image payloads.
+                    _rawOutputTokens.Clear();
+                    if (_rawOutputTokens.Capacity > MaximumRetainedRawOutputTokens)
+                        _rawOutputTokens.Capacity = 0;
                     if (outputStateLockTaken)
                         outputStateLock!.Release();
                     if (pooledItemBuffer is not null)
@@ -1662,7 +1668,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private RawOutputTokenization TokenizeRawWorkloadOutput(ReadOnlySpan<byte> data)
     {
         var batch = _dcsByteStreamParser.Process(data);
-        var tokens = new List<AnsiToken>();
+        // Workload filters receive this list and may keep it.
+        var tokens = _workloadFilters.Count == 0 ? _rawOutputTokens : new List<AnsiToken>();
         Dictionary<DcsToken, DcsFrame>? framedDcs = null;
         var textOffset = 0;
 
@@ -1744,7 +1751,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
         if (!string.IsNullOrEmpty(extracted.completeText))
         {
-            tokens.AddRange(AnsiTokenizer.TokenizeWithoutDcs(extracted.completeText));
+            AnsiTokenizer.TokenizeWithoutDcs(extracted.completeText, tokens);
         }
         if (flushAtBoundary && !string.IsNullOrEmpty(extracted.incompleteSequence))
         {
