@@ -143,6 +143,7 @@ internal sealed class PackedScrollbackRow
         // The pens used last, by the hash of their look.
         private readonly Pen?[] _recentPens = new Pen?[256];
         private PenRun[] _lastPens = [];
+        private bool _hasLink;
 
         /// <summary>Packs <paramref name="cells"/> followed by <paramref name="blankCount"/> blanks.</summary>
         public PackedScrollbackRow Pack(
@@ -167,8 +168,14 @@ internal sealed class PackedScrollbackRow
                     _pens.Add(new PenRun(width, PenFor(blank)));
             }
             var pens = CollectionsMarshal.AsSpan(_pens);
-            if (!pens.SequenceEqual(_lastPens))
-                _lastPens = pens.ToArray();
+            PenRun[] rowPens;
+            // Keeping the array of a row with a link would keep the data of the link after the row is gone.
+            if (_hasLink)
+                rowPens = pens.ToArray();
+            else if (pens.SequenceEqual(_lastPens))
+                rowPens = _lastPens;
+            else
+                rowPens = _lastPens = pens.ToArray();
 
             for (var start = 0; start < cells.Length;)
             {
@@ -204,10 +211,11 @@ internal sealed class PackedScrollbackRow
                 graphemes = [.. _graphemes];
 
             var row = new PackedScrollbackRow(
-                width, originalWidth, timestamp, rendition, _lastPens, data, writes.Length, graphemes);
+                width, originalWidth, timestamp, rendition, rowPens, data, writes.Length, graphemes);
             _pens.Clear();
             _writes.Clear();
             _graphemes.Clear();
+            _hasLink = false;
             return row;
         }
 
@@ -215,7 +223,10 @@ internal sealed class PackedScrollbackRow
         {
             // Keeping a linked pen here would keep the data of the link after the last row that shows it is gone.
             if (cell.TrackedHyperlink is not null)
+            {
+                _hasLink = true;
                 return new Pen(cell);
+            }
             var hash = HashCode.Combine(ColorKey(cell.Foreground), ColorKey(cell.Background), (int)cell.Attributes);
             ref var recent = ref _recentPens[hash & (_recentPens.Length - 1)];
             if (recent is null || !HasSamePen(recent.Cell, cell))
