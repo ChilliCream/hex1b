@@ -20,6 +20,11 @@ namespace Hex1b.Tokens;
 /// fallback path simply allocates a fresh record.
 /// </para>
 /// <para>
+/// Cursor and mode tokens parsed from terminal output are in fixed tables that all
+/// threads share without a lock. Every hit compares the token with the input, so a
+/// write lost to another thread only costs one more allocation.
+/// </para>
+/// <para>
 /// The SGR cache is keyed by a hash of the assembled <see cref="StringBuilder"/>
 /// contents with a span-vs-string equality verification on lookup, so cache hits
 /// never materialise the SGR text into a heap string.
@@ -41,6 +46,20 @@ internal static class AnsiTokenCache
     [ThreadStatic] private static Dictionary<ulong, SgrEntry>? t_sgrBytesCache;
 
     private static readonly ConcurrentDictionary<string, TextToken> s_textCache = new();
+
+    private const int MaxCursorPositionLength = 9;
+    private const int CursorMoveDirections = 6;
+    private const int CursorMoveCounts = 16;
+
+    private static readonly CursorPositionToken?[] s_cursorPositions = new CursorPositionToken?[1024];
+    private static readonly CursorMoveToken?[] s_cursorMoves = new CursorMoveToken?[CursorMoveDirections * CursorMoveCounts];
+    // A prime size gives the common modes different slots.
+    private static readonly PrivateModeToken?[] s_privateModes = new PrivateModeToken?[61];
+    // Indexed by ClearMode. ClearMode.AllAndScrollback does not exist for a line.
+    private static readonly ClearScreenToken[] s_clearScreens =
+        [new(ClearMode.ToEnd), new(ClearMode.ToStart), new(ClearMode.All), new(ClearMode.AllAndScrollback)];
+    private static readonly ClearLineToken[] s_clearLines =
+        [new(ClearMode.ToEnd), new(ClearMode.ToStart), new(ClearMode.All)];
 
     private const int MaxSgrCache = 4096;
     private const int MaxTextCache = 2048;
@@ -176,6 +195,66 @@ internal static class AnsiTokenCache
             s_textCache.TryAdd(text, token);
         return token;
     }
+
+    /// <summary>
+    /// Returns a token for a cursor position that keeps <paramref name="parameters"/> as its
+    /// original parameters. A position that is still in its slot allocates nothing.
+    /// </summary>
+    public static CursorPositionToken GetCursorPositionToken(int row, int column, ReadOnlySpan<char> parameters)
+    {
+        // Long parameters bypass the table, so that it cannot hold on to large strings.
+        if (parameters.Length > MaxCursorPositionLength)
+            return new CursorPositionToken(row, column, parameters.ToString());
+
+        // The factor is odd, so neighboring rows and columns get different slots.
+        var index = (uint)(row * 37 + column + parameters.Length) % (uint)s_cursorPositions.Length;
+        var token = s_cursorPositions[index];
+        if (token is null || token.Row != row || token.Column != column || !parameters.SequenceEqual(token.OriginalParams))
+        {
+            token = new CursorPositionToken(row, column, parameters.ToString());
+            s_cursorPositions[index] = token;
+        }
+        return token;
+    }
+
+    /// <summary>
+    /// Returns a token for a relative cursor move, which is shared if the count is small.
+    /// </summary>
+    public static CursorMoveToken GetCursorMoveToken(CursorMoveDirection direction, int count)
+    {
+        if ((uint)count >= CursorMoveCounts)
+            return new CursorMoveToken(direction, count);
+
+        return s_cursorMoves[(int)direction * CursorMoveCounts + count] ??= new CursorMoveToken(direction, count);
+    }
+
+    /// <summary>
+    /// Returns a token for a private mode change. Programs switch a few modes all the time,
+    /// for example to hide the cursor while they draw.
+    /// </summary>
+    public static PrivateModeToken GetPrivateModeToken(int mode, bool enable)
+    {
+        var index = (uint)(mode * 2 + (enable ? 1 : 0)) % (uint)s_privateModes.Length;
+        var token = s_privateModes[index];
+        if (token is null || token.Mode != mode || token.Enable != enable)
+        {
+            token = new PrivateModeToken(mode, enable);
+            s_privateModes[index] = token;
+        }
+        return token;
+    }
+
+    /// <summary>
+    /// Returns a token for an erase in the display, which is shared unless it is selective.
+    /// </summary>
+    public static ClearScreenToken GetClearScreenToken(ClearMode mode, bool selective) =>
+        selective ? new ClearScreenToken(mode, selective) : s_clearScreens[(int)mode];
+
+    /// <summary>
+    /// Returns a token for an erase in a line, which is shared unless it is selective.
+    /// </summary>
+    public static ClearLineToken GetClearLineToken(ClearMode mode, bool selective) =>
+        selective ? new ClearLineToken(mode, selective) : s_clearLines[(int)mode];
 
     // FNV-1a 64-bit hash over the builder's chars. Cheap, allocation-free, good
     // collision resistance for short SGR strings (<128 chars).

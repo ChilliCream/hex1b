@@ -334,7 +334,7 @@ public static class AnsiTokenizer
             return end + 1;
         }
 
-        var parameters = text[paramStart..end];
+        var parameters = text.AsSpan(paramStart, end - paramStart);
 
         switch (command)
         {
@@ -347,7 +347,7 @@ public static class AnsiTokenizer
             case 'g':
                 // Tab Clear (TBC): CSI Ps g
                 {
-                    var mode = string.IsNullOrEmpty(parameters) ? 0 : (int.TryParse(parameters, out var m) ? m : 0);
+                    var mode = parameters.IsEmpty ? 0 : (int.TryParse(parameters, out var m) ? m : 0);
                     tokens.Add(new TabClearToken(mode));
                 }
                 break;
@@ -366,24 +366,17 @@ public static class AnsiTokenizer
             case 'l':
                 // Set/reset mode — may contain multiple semicolon-separated parameters
                 // e.g., CSI ? 1002;1006;2004 h (sets modes 1002, 1006, and 2004 at once)
-                if (isPrivateMode)
                 {
-                    foreach (var part in parameters.Split(';'))
+                    var position = 0;
+                    while (TryReadPart(parameters, ref position, out var part))
                     {
-                        if (int.TryParse(part, out var modeValue))
-                        {
-                            tokens.Add(new PrivateModeToken(modeValue, command == 'h'));
-                        }
-                    }
-                }
-                else
-                {
-                    foreach (var part in parameters.Split(';'))
-                    {
-                        if (int.TryParse(part, out var stdMode))
-                        {
-                            tokens.Add(new StandardModeToken(stdMode, command == 'h'));
-                        }
+                        if (!TryParseNumber(part, out var modeValue))
+                            continue;
+
+                        if (isPrivateMode)
+                            tokens.Add(AnsiTokenCache.GetPrivateModeToken(modeValue, command == 'h'));
+                        else
+                            tokens.Add(new StandardModeToken(modeValue, command == 'h'));
                     }
                 }
                 break;
@@ -406,7 +399,7 @@ public static class AnsiTokenizer
                 if (parameters.Contains('"'))
                 {
                     // DECSCA — Select Character Protection Attribute
-                    var decscaParam = parameters.Replace("\"", "").Trim();
+                    var decscaParam = parameters.ToString().Replace("\"", "").Trim();
                     var decscaMode = string.IsNullOrEmpty(decscaParam) ? 0 : int.TryParse(decscaParam, out var dp) ? dp : 0;
                     tokens.Add(new DecscaToken(decscaMode));
                 }
@@ -447,16 +440,14 @@ public static class AnsiTokenizer
                 // CSI left ; right s = DECSLRM (Set Left Right Margins) when DECLRMM is enabled
                 // We emit LeftRightMarginToken when parameters are present; the terminal
                 // decides whether to interpret it based on DECLRMM state
-                if (string.IsNullOrEmpty(parameters))
+                if (parameters.IsEmpty)
                 {
                     tokens.Add(SaveCursorToken.Ansi);
                 }
                 else
                 {
                     // Parse as potential DECSLRM
-                    var marginParts = parameters.Split(';');
-                    var left = marginParts.Length > 0 && int.TryParse(marginParts[0], out var l) ? l : 1;
-                    var right = marginParts.Length > 1 && int.TryParse(marginParts[1], out var r) ? r : 0;
+                    var (left, right) = ParseTwoNumbers(parameters, 1, 0);
                     tokens.Add(new LeftRightMarginToken(left, right));
                 }
                 break;
@@ -497,23 +488,18 @@ public static class AnsiTokenizer
                 
             case 'E':
                 // Cursor Next Line (CNL)
-                tokens.Add(new CursorMoveToken(CursorMoveDirection.NextLine, ParseMoveCount(parameters)));
+                tokens.Add(AnsiTokenCache.GetCursorMoveToken(CursorMoveDirection.NextLine, ParseMoveCount(parameters)));
                 break;
-                
+
             case 'F':
                 // CSI 1;m F = End key with modifiers (xterm), CSI n F = Cursor Previous Line (CPL)
+                if (TryParseFunctionKeyWithModifier(parameters, out var fMod, maxModifier: int.MaxValue))
                 {
-                    var fParts = string.IsNullOrEmpty(parameters) ? [] : parameters.Split(';');
-                    if (fParts.Length == 2
-                        && int.TryParse(fParts[0], out var fFirst) && fFirst == 1
-                        && int.TryParse(fParts[1], out var fMod) && fMod >= 2)
-                    {
-                        tokens.Add(new SpecialKeyToken(4, fMod));
-                    }
-                    else
-                    {
-                        tokens.Add(new CursorMoveToken(CursorMoveDirection.PreviousLine, ParseMoveCount(parameters)));
-                    }
+                    tokens.Add(new SpecialKeyToken(4, fMod));
+                }
+                else
+                {
+                    tokens.Add(AnsiTokenCache.GetCursorMoveToken(CursorMoveDirection.PreviousLine, ParseMoveCount(parameters)));
                 }
                 break;
                 
@@ -558,7 +544,7 @@ public static class AnsiTokenizer
                 // CSI ! p = DECSTR (Soft Terminal Reset). Other 'p' finals (DECSCL,
                 // DECRQM, xterm pointer modes) stay unrecognized so raw passthrough
                 // keeps forwarding them unchanged.
-                if (!isPrivateMode && parameters == "!")
+                if (!isPrivateMode && parameters is "!")
                 {
                     tokens.Add(SoftResetToken.Instance);
                 }
@@ -634,7 +620,7 @@ public static class AnsiTokenizer
                 if (parameters.Contains('\''))
                 {
                     // DECDC - Delete Columns: CSI Ps ' ~
-                    tokens.Add(new DeleteColumnsToken(ParseMoveCountAllowZero(parameters.Replace("'", ""))));
+                    tokens.Add(new DeleteColumnsToken(ParseMoveCountAllowZero(parameters.ToString().Replace("'", ""))));
                 }
                 else
                 {
@@ -647,7 +633,7 @@ public static class AnsiTokenizer
                 if (parameters.Contains('\''))
                 {
                     // DECIC - Insert Columns: CSI Ps ' }
-                    tokens.Add(new InsertColumnsToken(ParseMoveCountAllowZero(parameters.Replace("'", ""))));
+                    tokens.Add(new InsertColumnsToken(ParseMoveCountAllowZero(parameters.ToString().Replace("'", ""))));
                 }
                 else
                 {
@@ -659,7 +645,7 @@ public static class AnsiTokenizer
                 if (parameters.Contains('$'))
                 {
                     // DECERA - Erase Rectangular Area: CSI Pt;Pl;Pb;Pr $ z
-                    tokens.Add(ParseRectangularErase(parameters, selective: false));
+                    tokens.Add(ParseRectangularErase(parameters.ToString(), selective: false));
                 }
                 else
                 {
@@ -671,7 +657,7 @@ public static class AnsiTokenizer
                 if (parameters.Contains('$'))
                 {
                     // DECSERA - Selective Erase Rectangular Area: CSI Pt;Pl;Pb;Pr $ {
-                    tokens.Add(ParseRectangularErase(parameters, selective: true));
+                    tokens.Add(ParseRectangularErase(parameters.ToString(), selective: true));
                 }
                 else
                 {
@@ -684,7 +670,7 @@ public static class AnsiTokenizer
                 // no parameter prefix; CSI > c (Secondary DA) and other prefixed
                 // variants are deliberately left unrecognized — only Primary DA drives
                 // Sixel support discovery (#455).
-                if (!isPrivateMode && (parameters.Length == 0 || parameters == "0"))
+                if (!isPrivateMode && parameters is "" or "0")
                 {
                     tokens.Add(new DeviceAttributesQueryToken());
                 }
@@ -795,13 +781,15 @@ public static class AnsiTokenizer
     /// <c>mod</c> is a valid xterm modifier code (2..16). When matched, the caller emits a
     /// <see cref="SpecialKeyToken"/> with the appropriate F-key code (11=F1, 12=F2, 13=F3, 14=F4).
     /// </summary>
-    private static bool TryParseFunctionKeyWithModifier(string parameters, out int modifier)
+    private static bool TryParseFunctionKeyWithModifier(ReadOnlySpan<char> parameters, out int modifier, int maxModifier = 16)
     {
         modifier = 0;
-        var parts = parameters.Split(';');
-        if (parts.Length == 2
-            && int.TryParse(parts[0], out var first) && first == 1
-            && int.TryParse(parts[1], out var mod) && mod >= 2 && mod <= 16)
+        var position = 0;
+        if (TryReadPart(parameters, ref position, out var firstPart)
+            && TryReadPart(parameters, ref position, out var secondPart)
+            && position > parameters.Length // No third part
+            && TryParseNumber(firstPart, out var first) && first == 1
+            && TryParseNumber(secondPart, out var mod) && mod >= 2 && mod <= maxModifier)
         {
             modifier = mod;
             return true;
@@ -809,64 +797,119 @@ public static class AnsiTokenizer
         return false;
     }
 
-    private static void ParseSpecialKey(string parameters, List<AnsiToken> tokens)
+    private static void ParseSpecialKey(ReadOnlySpan<char> parameters, List<AnsiToken> tokens)
     {
         // Format: n or n;m where n is key code and m is modifier
-        var parts = parameters.Split(';');
-        
-        if (parts.Length == 0 || !int.TryParse(parts[0], out var keyCode))
+        var position = 0;
+
+        if (!TryReadPart(parameters, ref position, out var keyPart) || !TryParseNumber(keyPart, out var keyCode))
         {
             tokens.Add(new SpecialKeyToken(0, 1));
             return;
         }
-        
+
         int modifiers = 1;
-        if (parts.Length >= 2 && int.TryParse(parts[1], out var m))
+        if (TryReadPart(parameters, ref position, out var modifierPart) && TryParseNumber(modifierPart, out var m))
         {
             modifiers = m;
         }
-        
+
         tokens.Add(new SpecialKeyToken(keyCode, modifiers));
     }
-    
-    private static int ParseMoveCount(string parameters)
+
+    /// <summary>
+    /// Reads the part at <paramref name="position"/> and moves the position past its semicolon.
+    /// The parts are those of <c>Split(';')</c>, so empty parts count, also a trailing one.
+    /// </summary>
+    private static bool TryReadPart(ReadOnlySpan<char> parameters, ref int position, out ReadOnlySpan<char> part)
     {
-        if (string.IsNullOrEmpty(parameters))
-            return 1;
-        return int.TryParse(parameters, out var count) && count > 0 ? count : 1;
+        if (position > parameters.Length)
+        {
+            part = default;
+            return false;
+        }
+
+        var end = position;
+        while (end < parameters.Length && parameters[end] != ';')
+            end++;
+
+        part = parameters[position..end];
+        position = end + 1;
+        return true;
     }
-    
-    private static int ParseMoveCountAllowZero(string parameters)
+
+    /// <summary>
+    /// Parses a number with the result of <c>int.TryParse</c>, which also accepts signs and
+    /// surrounding whitespace. Plain digits skip its culture lookup.
+    /// </summary>
+    private static bool TryParseNumber(ReadOnlySpan<char> text, out int value)
     {
-        if (string.IsNullOrEmpty(parameters))
+        // Nine digits cannot overflow.
+        if (text.Length is 0 or > 9)
+            return int.TryParse(text, out value);
+
+        var number = 0;
+        foreach (var ch in text)
+        {
+            if (!char.IsAsciiDigit(ch))
+                return int.TryParse(text, out value);
+            number = number * 10 + (ch - '0');
+        }
+
+        value = number;
+        return true;
+    }
+
+    /// <summary>
+    /// Parses the first two parts. A part that is missing or not a number gives its default.
+    /// </summary>
+    private static (int First, int Second) ParseTwoNumbers(ReadOnlySpan<char> parameters, int defaultFirst, int defaultSecond)
+    {
+        var position = 0;
+        var first = TryReadPart(parameters, ref position, out var firstPart) && TryParseNumber(firstPart, out var f)
+            ? f : defaultFirst;
+        var second = TryReadPart(parameters, ref position, out var secondPart) && TryParseNumber(secondPart, out var s)
+            ? s : defaultSecond;
+        return (first, second);
+    }
+
+    private static int ParseMoveCount(ReadOnlySpan<char> parameters)
+    {
+        if (parameters.IsEmpty)
             return 1;
-        return int.TryParse(parameters, out var count) && count >= 0 ? count : 1;
+        return TryParseNumber(parameters, out var count) && count > 0 ? count : 1;
+    }
+
+    private static int ParseMoveCountAllowZero(ReadOnlySpan<char> parameters)
+    {
+        if (parameters.IsEmpty)
+            return 1;
+        return TryParseNumber(parameters, out var count) && count >= 0 ? count : 1;
     }
 
     /// <summary>
     /// Parses arrow key parameters, distinguishing between cursor moves and arrow key inputs with modifiers.
     /// Format: empty, "n", or "1;m" where n is count and m is modifier code.
     /// </summary>
-    private static AnsiToken ParseArrowOrCursorMove(string parameters, CursorMoveDirection direction)
+    private static AnsiToken ParseArrowOrCursorMove(ReadOnlySpan<char> parameters, CursorMoveDirection direction)
     {
-        if (string.IsNullOrEmpty(parameters))
+        if (parameters.IsEmpty)
         {
             // Plain arrow key - use CursorMoveToken for backwards compatibility
-            return new CursorMoveToken(direction, 1);
+            return AnsiTokenCache.GetCursorMoveToken(direction, 1);
         }
 
-        var parts = parameters.Split(';');
-        
+        var (count, modifiers) = ParseTwoNumbers(parameters, 1, 1);
+
         // Check for modifier format: "1;m" where m >= 2 indicates modifiers
-        if (parts.Length >= 2 && int.TryParse(parts[1], out var modifiers) && modifiers >= 2)
+        if (modifiers >= 2)
         {
             // This is an arrow key with modifiers (Shift, Ctrl, Alt, or combinations)
             return new ArrowKeyToken(direction, modifiers);
         }
-        
+
         // Plain cursor move with count (e.g., "5" for move 5 cells)
-        var count = int.TryParse(parts[0], out var c) && c > 0 ? c : 1;
-        return new CursorMoveToken(direction, count);
+        return AnsiTokenCache.GetCursorMoveToken(direction, count > 0 ? count : 1);
     }
 
     /// <summary>
@@ -896,29 +939,16 @@ public static class AnsiTokenizer
         return 1;
     }
 
-    private static void ParseCursorPosition(string parameters, List<AnsiToken> tokens)
+    private static void ParseCursorPosition(ReadOnlySpan<char> parameters, List<AnsiToken> tokens)
     {
-        if (string.IsNullOrEmpty(parameters))
-        {
-            tokens.Add(new CursorPositionToken(1, 1, parameters));
-            return;
-        }
-
-        var parts = parameters.Split(';');
-        int row = 1, col = 1;
-
-        if (parts.Length >= 1 && int.TryParse(parts[0], out var r))
-            row = r;
-        if (parts.Length >= 2 && int.TryParse(parts[1], out var c))
-            col = c;
-
-        tokens.Add(new CursorPositionToken(row, col, parameters));
+        var (row, col) = ParseTwoNumbers(parameters, 1, 1);
+        tokens.Add(AnsiTokenCache.GetCursorPositionToken(row, col, parameters));
     }
 
-    private static void ParseClearScreen(string parameters, bool selective, List<AnsiToken> tokens)
+    private static void ParseClearScreen(ReadOnlySpan<char> parameters, bool selective, List<AnsiToken> tokens)
     {
-        var mode = string.IsNullOrEmpty(parameters) ? 0 :
-                   int.TryParse(parameters, out var m) ? m : 0;
+        var mode = parameters.IsEmpty ? 0 :
+                   TryParseNumber(parameters, out var m) ? m : 0;
 
         var clearMode = mode switch
         {
@@ -929,13 +959,13 @@ public static class AnsiTokenizer
             _ => ClearMode.ToEnd
         };
 
-        tokens.Add(new ClearScreenToken(clearMode, selective));
+        tokens.Add(AnsiTokenCache.GetClearScreenToken(clearMode, selective));
     }
 
-    private static void ParseClearLine(string parameters, bool selective, List<AnsiToken> tokens)
+    private static void ParseClearLine(ReadOnlySpan<char> parameters, bool selective, List<AnsiToken> tokens)
     {
-        var mode = string.IsNullOrEmpty(parameters) ? 0 :
-                   int.TryParse(parameters, out var m) ? m : 0;
+        var mode = parameters.IsEmpty ? 0 :
+                   TryParseNumber(parameters, out var m) ? m : 0;
 
         var clearMode = mode switch
         {
@@ -945,12 +975,12 @@ public static class AnsiTokenizer
             _ => ClearMode.ToEnd
         };
 
-        tokens.Add(new ClearLineToken(clearMode, selective));
+        tokens.Add(AnsiTokenCache.GetClearLineToken(clearMode, selective));
     }
 
-    private static void ParseCursorShape(string parameters, List<AnsiToken> tokens, string text, int start, int end)
+    private static void ParseCursorShape(ReadOnlySpan<char> parameters, List<AnsiToken> tokens, string text, int start, int end)
     {
-        if (string.IsNullOrEmpty(parameters))
+        if (parameters.IsEmpty)
         {
             tokens.Add(CursorShapeToken.Default);
             return;
@@ -980,18 +1010,16 @@ public static class AnsiTokenizer
             tokens.Add(new UnrecognizedSequenceToken(text[start..(end + 1)]));
     }
 
-    private static void ParseScrollRegion(string parameters, List<AnsiToken> tokens)
+    private static void ParseScrollRegion(ReadOnlySpan<char> parameters, List<AnsiToken> tokens)
     {
-        if (string.IsNullOrEmpty(parameters))
+        if (parameters.IsEmpty)
         {
             // Reset scroll region
             tokens.Add(ScrollRegionToken.Reset);
             return;
         }
 
-        var parts = parameters.Split(';');
-        var top = parts.Length > 0 && int.TryParse(parts[0], out var t) ? t : 0;
-        var bottom = parts.Length > 1 && int.TryParse(parts[1], out var b) ? b : 0;
+        var (top, bottom) = ParseTwoNumbers(parameters, 0, 0);
         tokens.Add(new ScrollRegionToken(top, bottom));
     }
 
