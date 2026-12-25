@@ -151,6 +151,102 @@ public class UnixPtyReadTests
     }
 
     [TestMethod]
+    public async Task ReadOutputAsync_OutputWhileConsumerIsBusy_ReturnsItAsOneBatch()
+    {
+        var written = Path.Combine(Path.GetTempPath(), $"hex1b-pty-{Guid.NewGuid():N}");
+        var process = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", "stty -echo; printf ready; read line; " +
+                "i=0; while [ \"$i\" -lt 80 ]; do printf '%s' \"$1\"; i=$((i+1)); done; : > \"$2\"; read line",
+                "fixture", new string('a', 100), written]);
+        using var cancellation = new CancellationTokenSource(Deadline);
+        try
+        {
+            await process.StartAsync(cancellation.Token).WaitAsync(Deadline);
+            await ReadExactAsync(process, "ready", cancellation.Token);
+            await WriteAsync(process, "go\n", cancellation.Token);
+            while (!File.Exists(written))
+                await Task.Delay(10, cancellation.Token);
+
+            // The kernel can still hold the last writes; everything before them must arrive at once.
+            var length = (await process.ReadOutputAsync(cancellation.Token).AsTask().WaitAsync(Deadline)).Length;
+            Assert.IsGreaterThan(4096, length);
+            while (length < 8000)
+            {
+                var bytes = await process.ReadOutputAsync(cancellation.Token).AsTask().WaitAsync(Deadline);
+                Assert.IsFalse(bytes.IsEmpty, $"Unexpected EOF after {length} bytes.");
+                length += bytes.Length;
+            }
+            Assert.AreEqual(8000, length);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await DisposeAsync(process);
+            File.Delete(written);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadOutputAsync_ConsumerStopsReading_BlocksChildUntilReadingContinues()
+    {
+        const int total = 1024 * 1024;
+        var written = Path.Combine(Path.GetTempPath(), $"hex1b-pty-{Guid.NewGuid():N}");
+        var process = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", $"stty -echo; printf ready; read line; head -c {total} /dev/zero; : > \"$1\"; read line",
+                "fixture", written]);
+        using var cancellation = new CancellationTokenSource(Deadline);
+        try
+        {
+            await process.StartAsync(cancellation.Token).WaitAsync(Deadline);
+            await ReadExactAsync(process, "ready", cancellation.Token);
+            await WriteAsync(process, "go\n", cancellation.Token);
+            var length = (await process.ReadOutputAsync(cancellation.Token).AsTask().WaitAsync(Deadline)).Length;
+            await Task.Delay(IdlePeriod, cancellation.Token);
+            Assert.IsFalse(File.Exists(written), "The child must not write everything while nobody reads.");
+
+            while (length < total)
+            {
+                var bytes = await process.ReadOutputAsync(cancellation.Token).AsTask().WaitAsync(Deadline);
+                Assert.IsFalse(bytes.IsEmpty, $"Unexpected EOF after {length} bytes.");
+                Assert.IsLessThanOrEqualTo(8192, bytes.Length, "A batch must stay bounded.");
+                length += bytes.Length;
+            }
+            Assert.AreEqual(total, length);
+            while (!File.Exists(written))
+                await Task.Delay(10, cancellation.Token);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await DisposeAsync(process);
+            File.Delete(written);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadOutputAsync_ChildReapedBeforeRead_ReturnsAllOutputThenEof()
+    {
+        var expected = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Range(1000, 1500)));
+        Assert.AreEqual(6000, expected.Length);
+        var process = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", "stty -echo; printf ready; read line; printf '%s' \"$1\"", "fixture", Encoding.ASCII.GetString(expected)]);
+        using var cancellation = new CancellationTokenSource(Deadline);
+        try
+        {
+            await process.StartAsync(cancellation.Token).WaitAsync(Deadline);
+            await ReadExactAsync(process, "ready", cancellation.Token);
+            await WriteAsync(process, "go\n", cancellation.Token);
+            Assert.AreEqual(0, await Task.Run(() => process.WaitForExitAsync(cancellation.Token)).WaitAsync(Deadline));
+            TestSeq.AreEqual(expected, await DrainAsync(process, cancellation.Token));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await DisposeAsync(process);
+        }
+    }
+
+    [TestMethod]
     public async Task ReadOutputAsync_EmptyChildExit_RepeatedReadsReturnPromptEof()
     {
         for (var iteration = 0; iteration < 10; iteration++)
