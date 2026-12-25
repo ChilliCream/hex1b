@@ -240,6 +240,9 @@ async function receiveFrame(buffer: ArrayBuffer): Promise<void> {
     if (history === undefined) {
       // Acknowledge an inventory fragment, but expose/draw only the completed snapshot.
       needsRender = false;
+      // No draw follows, so wait here for the uploads. Else the GPU does not pace the server.
+      await renderer.idle();
+      if (failed || stopped) return;
       frameInFlight = false;
       send({ type: "ack", revision: next.revision });
       return;
