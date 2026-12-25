@@ -4635,7 +4635,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 break;
             case ClearMode.All:
             case ClearMode.AllAndScrollback:
-                var visibleRelativeKgpGraphIds = mode == ClearMode.All
+                var visibleRelativeKgpGraphIds = mode == ClearMode.All && _kgpGraphicsState.ActivePlacements.Count != 0
                     ? CaptureActiveKgpPlacementsForMutation()
                         .Where(placement => placement.RenderGeometry is null)
                         .Select(placement => placement.GraphId)
@@ -4693,7 +4693,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 effectiveRight == _width - 1 ? _width : effectiveRight, respectProtection);
         
         var eraseCell = CreateEraseCell();
-        int clearedCount = 0;
+        int lastColumn = Math.Min(effectiveRight, _width - 1);
         switch (mode)
         {
             case ClearMode.ToEnd:
@@ -4703,25 +4703,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     if (!respectProtection || !IsProtectedCell(_cursorY, _cursorX - 1))
                     {
                         SetCell(_cursorY, _cursorX - 1, eraseCell, impacts);
-                        clearedCount++;
                     }
                 }
-                for (int x = _cursorX; x <= effectiveRight && x < _width; x++)
-                {
-                    if (respectProtection && IsProtectedCell(_cursorY, x))
-                        continue;
-                    SetCell(_cursorY, x, eraseCell, impacts);
-                    clearedCount++;
-                }
+                FillScreenCells(_cursorY, _cursorX, lastColumn, eraseCell, impacts, respectProtection);
                 break;
             case ClearMode.ToStart:
-                for (int x = effectiveLeft; x <= _cursorX && x < _width; x++)
-                {
-                    if (respectProtection && IsProtectedCell(_cursorY, x))
-                        continue;
-                    SetCell(_cursorY, x, eraseCell, impacts);
-                    clearedCount++;
-                }
+                FillScreenCells(_cursorY, effectiveLeft, Math.Min(_cursorX, _width - 1), eraseCell, impacts,
+                    respectProtection);
                 // If cursor stopped on the leading half of a wide char, also clear continuation
                 if (_cursorX + 1 <= effectiveRight && _cursorX + 1 < _width &&
                     _screenBuffer[_cursorY, _cursorX + 1].Character == "")
@@ -4729,18 +4717,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     if (!respectProtection || !IsProtectedCell(_cursorY, _cursorX + 1))
                     {
                         SetCell(_cursorY, _cursorX + 1, eraseCell, impacts);
-                        clearedCount++;
                     }
                 }
                 break;
             case ClearMode.All:
-                for (int x = effectiveLeft; x <= effectiveRight && x < _width; x++)
-                {
-                    if (respectProtection && IsProtectedCell(_cursorY, x))
-                        continue;
-                    SetCell(_cursorY, x, eraseCell, impacts);
-                    clearedCount++;
-                }
+                FillScreenCells(_cursorY, effectiveLeft, lastColumn, eraseCell, impacts, respectProtection);
                 break;
         }
     }
@@ -4947,7 +4928,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         
         // Always save the main screen buffer for internal state (needed for snapshots)
         // and for presentation adapters that don't handle alternate screen natively
-        _savedMainScreenBuffer = _screenBuffer.Clone();
+        _savedMainScreenBuffer = _screenBuffer;
+        _screenBuffer = new TerminalScreenBuffer(_width, _height);
         
         _kgpGraphicsState.EnterAlternateScreen();
         _sixelGraphicsState.EnterAlternateScreen();
@@ -5052,12 +5034,21 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 anchor.RowId = null;
         }
         InvalidateTextAnchorRetention();
+        var takesOver = savedWidth == _width && savedHeight == _height && CanWriteCellSpans(restoreImpacts);
+        if (takesOver)
+        {
+            _screenBuffer.ReleaseHyperlinks();
+            _screenBuffer = savedBuffer;
+        }
         for (int y = 0; y < restoreHeight; y++)
         {
-            _screenBuffer.SetRendition(y, savedBuffer.GetRendition(y));
-            for (int x = 0; x < restoreWidth; x++)
-                SetCell(y, x, savedBuffer[y, x], restoreImpacts);
-            var edge = _screenBuffer[y, _width - 1];
+            if (!takesOver)
+            {
+                _screenBuffer.SetRendition(y, savedBuffer.GetRendition(y));
+                for (int x = 0; x < restoreWidth; x++)
+                    SetCell(y, x, savedBuffer[y, x], restoreImpacts);
+            }
+            var edge = _screenBuffer.Peek(y, _width - 1);
             if (restoreWidth == _width && !string.IsNullOrEmpty(edge.Character) &&
                 DisplayWidth.GetGraphemeWidth(edge.Character) > 1)
                 SetCell(y, _width - 1, TerminalCell.Empty, restoreImpacts);
@@ -5852,15 +5843,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         var eraseCell = CreateEraseCell();
 
         for (var y = top; y <= bottom; y++)
-        {
-            for (var x = left; x <= right; x++)
-            {
-                if (token.Selective && IsProtectedCell(y, x))
-                    continue;
-
-                SetCell(y, x, eraseCell, impacts);
-            }
-        }
+            FillScreenCells(y, left, right, eraseCell, impacts, token.Selective);
     }
     
     private void DeleteCharacters(int count, List<CellImpact>? impacts = null)
@@ -5906,18 +5889,22 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
         
         ShiftTextAnchorsInRow(row, column, rightEdge, count, insert: false);
-        for (int x = column; x < rightEdge - count; x++)
-        {
-            var cellFromRight = _screenBuffer[row, x + count];
-            cellFromRight.TrackedHyperlink?.AddRef();
-            SetCell(row, x, cellFromRight, impacts);
-        }
-        
-        // Fill the right edge with blanks
         var eraseCell = CreateEraseCell();
-        for (int x = rightEdge - count; x < rightEdge; x++)
+        if (CanWriteCellSpans(impacts))
         {
-            SetCell(row, x, eraseCell, impacts);
+            _screenBuffer.ShiftCells(row, column, rightEdge, count, toRight: false, eraseCell);
+        }
+        else
+        {
+            for (int x = column; x < rightEdge - count; x++)
+            {
+                var cellFromRight = _screenBuffer[row, x + count];
+                cellFromRight.TrackedHyperlink?.AddRef();
+                SetCell(row, x, cellFromRight, impacts);
+            }
+            
+            // Fill the right edge with blanks
+            FillScreenCells(row, rightEdge - count, rightEdge - 1, eraseCell, impacts);
         }
         
         // Clean up wide char orphans after shift and erasure:
@@ -6007,6 +5994,12 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         
         // Shift characters right
         ShiftTextAnchorsInRow(row, column, rightEdge, count, insert: true, printing: printing);
+        var eraseCell2 = CreateEraseCell();
+        if (CanWriteCellSpans(impacts))
+        {
+            _screenBuffer.ShiftCells(row, column, rightEdge, count, toRight: true, eraseCell2);
+            return;
+        }
         for (int x = rightEdge - 1; x >= column + count; x--)
         {
             var cellFromLeft = _screenBuffer[row, x - count];
@@ -6015,11 +6008,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
         
         // Insert blanks at cursor position
-        var eraseCell2 = CreateEraseCell();
-        for (int x = column; x < column + count && x < rightEdge; x++)
-        {
-            SetCell(row, x, eraseCell2, impacts);
-        }
+        FillScreenCells(row, column, column + count - 1, eraseCell2, impacts);
     }
     
     private void EraseCharacters(int count, List<CellImpact>? impacts = null)
@@ -6062,13 +6051,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             }
         }
         
-        var eraseCell = CreateEraseCell();
-        for (int x = _cursorX; x < _cursorX + count; x++)
-        {
-            if (respectProtection && IsProtectedCell(_cursorY, x))
-                continue;
-            SetCell(_cursorY, x, eraseCell, impacts);
-        }
+        FillScreenCells(_cursorY, _cursorX, _cursorX + count - 1, CreateEraseCell(), impacts, respectProtection);
     }
     
     private bool RepeatLastCharacter(int count, List<CellImpact>? impacts)
@@ -6086,6 +6069,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             if (!WriteGrapheme(_lastPrintedCell.Character, graphemeWidth, impacts,
                 source: _lastPrintedCell with { TrackedHyperlink = null }))
                 return false;
+            if (graphemeWidth == 1 && CanWriteCellSpans(impacts))
+                i += RepeatLastCell(count - i - 1);
         }
 
         return true;
