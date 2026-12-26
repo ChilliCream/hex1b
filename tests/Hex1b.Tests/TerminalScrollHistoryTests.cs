@@ -55,7 +55,10 @@ public class TerminalScrollHistoryTests
                 args.Terminal.Resize(8, 3);
             }).Build();
 
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\aold\r\none\r\ntwo"));
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\aold\r\none"));
+        Assert.AreEqual((1, 1), (terminal.CommandMarks.Count, terminal.TextAnchorCount));
+
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\r\ntwo"));
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\r\n3\r\n4\r\n5\r\n6"));
 
         Assert.IsTrue(resized);
