@@ -382,6 +382,7 @@ public sealed partial class Hex1bTerminal
             view.CustomMarkers.Clear();
             view.MarkerResult = null;
             _markerDetailsViews.Remove(view);
+            view.Screen.Clear();
         }
     }
 
