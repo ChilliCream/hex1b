@@ -56,9 +56,10 @@ public class Hmp1ScrollbackStateTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task Server_LegacyClient_OmitsNewFieldsAndFrames(bool historyVersionOne)
+    [DataRow(0)]
+    [DataRow(1)]
+    [DataRow(2)]
+    public async Task Server_LegacyClient_OmitsNewFieldsAndFrames(int historyVersion)
     {
         using var workload = new Hex1bAppWorkloadAdapter();
         await using var server = new Hmp1PresentationAdapter(20, 5);
@@ -70,9 +71,9 @@ public class Hmp1ScrollbackStateTests
         using var timeout = new CancellationTokenSource(Timeout);
         var accepting = server.AddClient(streams.Server, TestContext.Current.CancellationToken);
         await Hmp1Protocol.WriteFrameAsync(wire, Hmp1FrameType.ClientHello,
-            Encoding.UTF8.GetBytes(historyVersionOne
-                ? """{"displayName":"old","defaultRole":"secondary","scrollbackHistoryVersion":1,"scrollbackHistoryRows":100}"""
-                : """{"displayName":"old","defaultRole":"secondary"}"""), timeout.Token);
+            Encoding.UTF8.GetBytes(historyVersion == 0
+                ? """{"displayName":"old","defaultRole":"secondary"}"""
+                : $$"""{"displayName":"old","defaultRole":"secondary","scrollbackHistoryVersion":{{historyVersion}},"scrollbackHistoryRows":100}"""), timeout.Token);
         var hello = await Hmp1Protocol.ReadFrameAsync(wire, timeout.Token);
         Assert.AreEqual(Hmp1FrameType.Hello, hello!.Value.Type);
         using var json = JsonDocument.Parse(hello.Value.Payload);
@@ -227,13 +228,17 @@ public class Hmp1ScrollbackStateTests
     }
 
     [TestMethod]
-    [DataRow("", true)]
-    [DataRow("x", true)]
-    [DataRow("", false)]
-    [DataRow("x", false)]
-    public async Task LateAttach_WideGlyphRestoredByResize_ClearsOtherHalfOnOverwrite(string prefix, bool overwriteHead)
+    [DataRow("\u754c", "", true)]
+    [DataRow("\u754c", "x", true)]
+    [DataRow("\u754c", "", false)]
+    [DataRow("\u754c", "x", false)]
+    [DataRow("\u0E01\u0E33", "", true)]
+    [DataRow("\u0E01\u0E33", "x", true)]
+    [DataRow("\u0E01\u0E33", "", false)]
+    [DataRow("\u0E01\u0E33", "x", false)]
+    public async Task LateAttach_WideGlyphRestoredByResize_ClearsOtherHalfOnOverwrite(
+        string wide, string prefix, bool overwriteHead)
     {
-        const string wide = "\u754c";
         using var workload = new Hex1bAppWorkloadAdapter();
         await using var server = new Hmp1PresentationAdapter(8, 3);
         await using var producer = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
@@ -380,9 +385,29 @@ public class Hmp1ScrollbackStateTests
     }
 
     [TestMethod]
+    [DataRow("\u754c")]
+    [DataRow("\u0e01\u0e33")]
+    public void RowCodec_GraphemeGeometry_RoundTripsWithoutInferringFromText(string grapheme)
+    {
+        var head = TerminalCell.Empty with { Character = grapheme };
+        var blank = TerminalCell.Empty with { Character = "" };
+        TerminalCell[] cells =
+        [
+            head with { IsPartOfWideGrapheme = true }, blank with { IsPartOfWideGrapheme = true },
+            head, blank,
+            TerminalCell.Empty with { IsWideWrapPadding = true }
+        ];
+
+        var encoded = Hmp1ScrollbackRowCodec.Encode(new(cells, cells.Length, default));
+
+        TestSeq.AreEqual(cells, Hmp1ScrollbackRowCodec.Decode(encoded).Row.Cells);
+    }
+
+    [TestMethod]
     [DataRow(0)]
     [DataRow(1)]
     [DataRow(2)]
+    [DataRow(3)]
     public void RowCodec_MalformedRow_RejectsBeforeImport(int mutation)
     {
         var bytes = Hmp1ScrollbackRowCodec.Encode(new([TerminalCell.Empty], 1, default));
@@ -396,6 +421,9 @@ public class Hmp1ScrollbackStateTests
                 break;
             case 2:
                 bytes = [.. bytes, 0];
+                break;
+            case 3:
+                bytes[24] = 0x80; // Unknown cell geometry flag.
                 break;
         }
         Assert.ThrowsExactly<InvalidDataException>(() => Hmp1ScrollbackRowCodec.Decode(bytes));
@@ -523,6 +551,7 @@ public class Hmp1ScrollbackStateTests
                 Assert.AreEqual(a.Character, b.Character, $"Row {row}, cell {col}");
                 Assert.AreEqual(a.Attributes, b.Attributes);
                 Assert.AreEqual(a.IsWideWrapPadding, b.IsWideWrapPadding);
+                Assert.AreEqual(a.IsPartOfWideGrapheme, b.IsPartOfWideGrapheme);
                 Assert.AreEqual(a.Foreground, b.Foreground);
                 Assert.AreEqual(a.Background, b.Background);
                 Assert.AreEqual(a.UnderlineColor, b.UnderlineColor);
