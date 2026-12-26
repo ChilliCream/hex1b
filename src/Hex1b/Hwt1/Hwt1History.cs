@@ -5,8 +5,10 @@ internal sealed record Hwt1History(
     bool Following, string[] RowIds, long RequestId,
     Hwt1SelectionState Selection, Hwt1CopyState? Copy)
 {
+    public bool? TopContinues { get; init; }
     public Hwt1Marker[] Markers { get; init; } = [];
     public Hwt1MarkerResult? MarkerResult { get; init; }
     public Hwt1MarkerPage? MarkerPage { get; init; }
     public string? ViewportError { get; init; }
+    public Hwt1FindState? Find { get; init; }
 }

@@ -122,6 +122,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly TaskCompletionSource<(string PumpName, Exception Error)> _pumpFaultTcs =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _writeSequence; // Monotonically increasing write order counter
+    private DateTimeOffset _outputTime; // Read once per batch of tokens, for all cells and rows that the batch writes
     private long _outputBytesRead;
     private Hmp1TerminalState? _hmp1State;
     private SemaphoreSlim? _hmp1OutputStateLock;
@@ -133,6 +134,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder(); // Handles incomplete UTF-8 sequences across workload output reads
     private readonly byte[] _pendingUtf8Output = new byte[3];
     private int _pendingUtf8OutputLength;
+    private const int MaximumRetainedRawOutputTokens = 8192; // 64 KB of references, below the large object heap
+    private readonly List<AnsiToken> _rawOutputTokens = []; // Tokens of the current raw output read, only used by the output pump
     private readonly Decoder _inputUtf8Decoder = Encoding.UTF8.GetDecoder(); // Handles incomplete UTF-8 sequences across presentation input reads
     private readonly DcsByteStreamParser _dcsByteStreamParser;
     private List<TerminalGraphicsImpact>? _currentGraphicsImpacts;
@@ -164,7 +167,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     // once we can show it's a runtime bug rather than a usage error):
     // https://github.com/mitchdenny/hex1b/issues/353
     private static readonly bool s_inputDecoderIsBroken = OperatingSystem.IsBrowser();
-    private string _incompleteSequenceBuffer = ""; // Buffers incomplete ANSI escape sequences across workload output reads
+    private const int OutputDecodeBufferRetentionLimit = 32 * 1024;
+    private char[] _outputDecodeBuffer = []; // Reused to decode workload output; starts with the incomplete ANSI escape sequence of the previous read
+    private int _incompleteSequenceLength; // Length of that incomplete sequence
     private string _incompleteInputSequenceBuffer = ""; // Buffers incomplete ANSI escape sequences across presentation input reads
     
     // Escape-sequence timeout: channel-based architecture for zero-alloc disambiguation.
@@ -1520,22 +1525,27 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
                 IReadOnlyList<AnsiToken> tokens;
                 IReadOnlyDictionary<DcsToken, DcsFrame>? framedDcs = null;
+                var plainLength = 0;
+                var plainTokenCount = 0;
 
                 if (preTokenizedTokens != null &&
                     !_discardingProgramStatus &&
                     !_dcsByteStreamParser.HasPendingInput &&
-                    string.IsNullOrEmpty(_incompleteSequenceBuffer))
+                    _incompleteSequenceLength == 0)
                 {
                     tokens = NormalizePreTokenizedTokens(preTokenizedTokens);
                 }
                 else
                 {
-                    var tokenization = TokenizeRawWorkloadOutput(data.Span);
+                    // Without filters and impacts, nothing needs tokens for plain text at the start of the chunk.
+                    if (rawProcessingFastPath)
+                        plainLength = MeasurePlainOutput(data.Span, out plainTokenCount);
+                    var tokenization = TokenizeRawWorkloadOutput(data.Span[plainLength..]);
                     tokens = tokenization.Tokens;
                     framedDcs = tokenization.FramedDcs;
                 }
                 
-                _metrics.TerminalOutputTokens.Record(tokens.Count);
+                _metrics.TerminalOutputTokens.Record(plainTokenCount + tokens.Count);
                 
                 // FAST PATH: If no filters are active AND presentation doesn't need cell impacts,
                 // apply tokens to buffer and forward bytes directly.
@@ -1544,7 +1554,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 {
                     // Still apply tokens to internal buffer so CreateSnapshot() works
                     Hmp1ApplyingWorkloadOutput = true;
-                    ApplyTokens(tokens, framedDcs);
+                    ApplyTokens(tokens, framedDcs, data.Span[..plainLength]);
                     Hmp1ApplyingWorkloadOutput = false;
                     continue;
                 }
@@ -1600,6 +1610,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     Hmp1ReplayProgramStatusState = null;
                     Hmp1ReplayScrollbackState = null;
                     Hmp1ReplayCommandMarkState = null;
+                    // Release the tokens of this read, which can hold large image payloads.
+                    _rawOutputTokens.Clear();
+                    if (_rawOutputTokens.Capacity > MaximumRetainedRawOutputTokens)
+                        _rawOutputTokens.Capacity = 0;
                     if (outputStateLockTaken)
                         outputStateLock!.Release();
                     if (pooledItemBuffer is not null)
@@ -1644,7 +1658,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         // that framing state without carrying any untrusted discarded content.
         var prefix = _discardingProgramStatus
             ? "\x1b]7501;" + new string('x', TerminalProgramStatusCodec.MaximumSequenceBytes - 7 + 1)
-            : _incompleteSequenceBuffer;
+            : new ReadOnlySpan<char>(_outputDecodeBuffer, 0, _incompleteSequenceLength);
         var pendingEscape = _dcsByteStreamParser.HasPendingGroundEscape ||
             _discardingProgramStatus && _discardedProgramStatusEscape;
         var prefixBytes = Encoding.UTF8.GetByteCount(prefix);
@@ -1660,14 +1674,15 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private RawOutputTokenization TokenizeRawWorkloadOutput(ReadOnlySpan<byte> data)
     {
         var batch = _dcsByteStreamParser.Process(data);
-        var tokens = new List<AnsiToken>();
+        // Workload filters receive this list and may keep it.
+        var tokens = _workloadFilters.Count == 0 ? _rawOutputTokens : new List<AnsiToken>();
         Dictionary<DcsToken, DcsFrame>? framedDcs = null;
         var textOffset = 0;
 
         foreach (var boundary in batch.Frames)
         {
             AppendDecodedTokens(
-                batch.TextBytes.Span[textOffset..boundary.TextByteOffset],
+                batch.TextBytes[textOffset..boundary.TextByteOffset],
                 tokens,
                 flushAtBoundary: true);
             textOffset = boundary.TextByteOffset;
@@ -1686,7 +1701,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             framedDcs.Add(token, frame);
         }
 
-        AppendDecodedTokens(batch.TextBytes.Span[textOffset..], tokens);
+        AppendDecodedTokens(batch.TextBytes[textOffset..], tokens);
         return new RawOutputTokenization(tokens, framedDcs);
     }
 
@@ -1700,31 +1715,49 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             return;
         }
 
-        var charCount = _utf8Decoder.GetCharCount(data, flushAtBoundary);
-        var chars = new char[charCount];
-        _utf8Decoder.GetChars(data, chars, flushAtBoundary);
+        // Decode behind the incomplete sequence of the previous read. The extra character
+        // is for the ESC that FilterProgramStatusFraming can put back in front of the text.
+        var prefixLength = _incompleteSequenceLength;
+        var capacity = prefixLength + Encoding.UTF8.GetMaxCharCount(data.Length) + 1;
+        if (_outputDecodeBuffer.Length < capacity)
+            Array.Resize(ref _outputDecodeBuffer, Math.Max(capacity, _outputDecodeBuffer.Length * 2));
+        var charCount = _utf8Decoder.GetChars(data, _outputDecodeBuffer.AsSpan(prefixLength), flushAtBoundary);
         TrackPendingUtf8Output(data, flushAtBoundary);
-        var decodedText = new string(chars);
 
-        var text = _incompleteSequenceBuffer + decodedText;
-        _incompleteSequenceBuffer = "";
-        text = FilterProgramStatusFraming(text, flushAtBoundary);
+        // Only an OSC 7501 report or the rest of a discarded one needs the filter.
+        var text = new ReadOnlySpan<char>(_outputDecodeBuffer, 0, prefixLength + charCount);
+        if (_discardingProgramStatus || text.Contains("7501;", StringComparison.Ordinal))
+            text = FilterProgramStatusFraming(text.ToString(), flushAtBoundary);
 
-        var extracted = ExtractIncompleteEscapeSequence(text, recognizeC1Dcs: false);
+        var incompleteStart = FindTrailingIncompleteEscapeSequenceStart(text, recognizeC1Dcs: false);
+        if (incompleteStart < 0)
+            incompleteStart = text.Length;
+        var extracted = (
+            completeText: text[..incompleteStart].ToString(),
+            incompleteSequence: flushAtBoundary ? text[incompleteStart..].ToString() : "");
         if (flushAtBoundary)
         {
             _utf8Decoder.Reset();
             _discardingProgramStatus = false;
             _discardedProgramStatusEscape = false;
+            _incompleteSequenceLength = 0;
         }
         else
         {
-            _incompleteSequenceBuffer = extracted.incompleteSequence;
+            text[incompleteStart..].CopyTo(_outputDecodeBuffer);
+            _incompleteSequenceLength = text.Length - incompleteStart;
+        }
+
+        // Do not keep the memory of an unusually large read or sequence.
+        if (_outputDecodeBuffer.Length > OutputDecodeBufferRetentionLimit &&
+            _incompleteSequenceLength <= _outputDecodeBuffer.Length / 4)
+        {
+            _outputDecodeBuffer = _outputDecodeBuffer[.._incompleteSequenceLength];
         }
 
         if (!string.IsNullOrEmpty(extracted.completeText))
         {
-            tokens.AddRange(AnsiTokenizer.TokenizeWithoutDcs(extracted.completeText));
+            AnsiTokenizer.TokenizeWithoutDcs(extracted.completeText, tokens);
         }
         if (flushAtBoundary && !string.IsNullOrEmpty(extracted.incompleteSequence))
         {
@@ -2240,11 +2273,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         ScrollbackWidth scrollbackWidth,
         int? textViewportTop = null,
         bool includeAllKgpImages = false,
-        bool includeSavedTitles = false)
+        bool includeSavedTitles = false,
+        Hwt1ScreenCapture? screenCapture = null)
     {
         lock (_bufferLock)
         {
-            var screenBuffer = new TerminalCell[_height, _width];
+            screenCapture?.Update(_screenBuffer);
+            var screenBuffer = screenCapture?.Cells ?? new TerminalCell[_height, _width];
             var lineRenditions = _screenBuffer.CopyRenditions();
             if (textViewportTop is int top)
             {
@@ -2256,19 +2291,20 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                         screenBuffer[row, column] = text.Cell(top + row, column);
                 }
             }
-            else
+            else if (screenCapture is null)
                 _screenBuffer.CopyCellsTo(screenBuffer);
-            for (int y = 0; y < _height; y++)
+            if (screenCapture is null)
             {
-                for (int x = 0; x < _width; x++)
+                for (int y = 0; y < _height; y++)
                 {
-                    screenBuffer[y, x].TrackedHyperlink?.AddRef();
+                    for (int x = 0; x < _width; x++)
+                    {
+                        screenBuffer[y, x].TrackedHyperlink?.AddRef();
+                    }
                 }
             }
 
-            var allScrollbackEntries = textViewportTop is null && !_inAlternateScreen && _scrollbackBuffer is { } scrollback
-                ? scrollback.GetEntries(scrollback.Count)
-                : [];
+            var allScrollbackEntries = GetActiveHistoryRows();
             var selectedScrollbackEntries = !_inAlternateScreen && scrollbackLines > 0
                 ? _scrollbackBuffer?.GetEntries(scrollbackLines) ?? []
                 : [];
@@ -2349,7 +2385,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 [.. _commandMarks])
             {
                 LineRenditions = lineRenditions,
-                ProgramStatus = _programStatus
+                ProgramStatus = _programStatus,
+                ChangedRows = screenCapture?.ChangedRows
             };
         }
     }
@@ -2801,10 +2838,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
         else if (_scrollbackBuffer is not null)
         {
+            var firstRowContinues = _scrollbackBuffer.FirstRowContinues;
             _scrollbackBuffer.Clear();
+            _scrollbackBuffer.FirstRowContinues = firstRowContinues;
+            var timestamp = _timeProvider.GetUtcNow();
             foreach (var sbRow in result.ScrollbackRows)
             {
-                _scrollbackBuffer.PushWithIdentity(sbRow.Cells, sbRow.OriginalWidth, _timeProvider.GetUtcNow(), sbRow.Rendition);
+                _scrollbackBuffer.PushWithIdentity(sbRow.Cells, sbRow.OriginalWidth, timestamp, sbRow.Rendition);
             }
 
             replacement = new ScrollbackReplacementResult(
@@ -3128,13 +3168,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         {
             ClearScreenRow(y, 0, _width - 1, eraseCell, impacts, respectProtection);
         }
-        if (!respectProtection)
-        {
-            _currentForeground = null;
-            _currentBackground = null;
-            _currentUnderlineColor = null;
-            _currentUnderlineStyle = UnderlineStyle.None;
-        }
     }
     
     /// <summary>
@@ -3148,10 +3181,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         {
             ClearScreenRow(y, 0, _width - 1, TerminalCell.Empty, null, damageSixel: false);
         }
-        _currentForeground = null;
-        _currentBackground = null;
-        _currentUnderlineColor = null;
-        _currentUnderlineStyle = UnderlineStyle.None;
     }
 
     /// <summary>
@@ -3163,9 +3192,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// </remarks>
     /// <param name="tokens">The tokens to apply.</param>
     /// <param name="framedDcs">Structured DCS frames already parsed from raw bytes.</param>
+    /// <param name="plainOutput">Plain output of the same batch that comes before the tokens.</param>
     internal void ApplyTokens(
         IReadOnlyList<AnsiToken> tokens,
-        IReadOnlyDictionary<DcsToken, DcsFrame>? framedDcs = null)
+        IReadOnlyDictionary<DcsToken, DcsFrame>? framedDcs = null,
+        ReadOnlySpan<byte> plainOutput = default)
     {
         lock (_bufferLock)
         {
@@ -3173,6 +3204,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 return;
 
             using var application = new CaptureApplication(this);
+            _outputTime = _timeProvider.GetUtcNow();
+            tokens = ApplyPlainOutput(plainOutput, tokens);
             foreach (var token in tokens)
             {
                 if (_disposed)
@@ -3222,6 +3255,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 return [];
 
             using var application = new CaptureApplication(this);
+            _outputTime = _timeProvider.GetUtcNow();
             // Capture publication uses the successfully applied prefix, not the input batch.
             collectImpacts |= _captures is not null;
             var result = new List<AppliedToken>(collectImpacts ? tokens.Count : 0);
@@ -3680,7 +3714,6 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     anchor.RowId = null;
                 InvalidateTextAnchorRetention();
                 _savedMainTextRowIds = null;
-                _savedMainTextHistoryRowIds = null;
                 SetActivityState(TerminalActivityState.Default);
                 SetProgramStatus(new([]));
                 SetSynchronizedOutputMode(false);
@@ -4038,8 +4071,26 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             if (_disposed)
                 return false;
 
+            if (impacts is null && CanWritePlainText())
+            {
+                var plainLength = AnsiTokenizer.PlainAsciiLength(text, i);
+                if (plainLength > 0)
+                {
+                    if (!WritePlainText(text.AsSpan(i, plainLength)))
+                        return false;
+                    i += plainLength;
+                    continue;
+                }
+            }
+
+            // Most characters cannot combine with their neighbors, and their string and width are known.
+            var character = SharedCharacter.At(text, i, _graphemeClusterMode);
             string grapheme;
-            if (_graphemeClusterMode)
+            if (character is not null)
+            {
+                grapheme = character.Text;
+            }
+            else if (_graphemeClusterMode)
             {
                 grapheme = GetGraphemeAt(text, i);
             }
@@ -4056,14 +4107,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             var activeCharset = GetActiveCharset();
             if (activeCharset == '0' && grapheme.Length == 1 && grapheme[0] >= 0x60 && grapheme[0] <= 0x7E)
             {
-                grapheme = MapDecSpecialGraphics(grapheme[0]).ToString();
+                character = SharedCharacter.Get(new Rune(MapDecSpecialGraphics(grapheme[0])));
+                grapheme = character.Text;
             }
-            
-            var graphemeWidth = DisplayWidth.GetGraphemeWidth(grapheme);
-            
+
             // Apply mode 2027 multi-codepoint width adjustment
-            graphemeWidth = AdjustGraphemeWidth(grapheme, graphemeWidth);
-            
+            var graphemeWidth = character?.Width ??
+                AdjustGraphemeWidth(grapheme, DisplayWidth.GetGraphemeWidth(grapheme));
+
             // Retroactive variation selector handling:
             // When VS15 (U+FE0E) or VS16 (U+FE0F) arrives as a standalone character
             // (not part of the same grapheme cluster as the base), modern terminals
@@ -4151,6 +4202,16 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             if (!WriteGrapheme(grapheme, graphemeWidth, impacts))
                 return false;
             i += grapheme.Length;
+
+            // Borders and bars repeat one character. A copy that is followed by another copy cannot
+            // combine with what comes next, so it is the same grapheme again.
+            while (graphemeWidth == 1 && grapheme.Length == 1 && i + 1 < text.Length &&
+                   text[i] == text[i - 1] && text[i + 1] == text[i])
+            {
+                if (!WriteGrapheme(grapheme, graphemeWidth, impacts))
+                    return false;
+                i++;
+            }
         }
 
         return true;
@@ -4585,7 +4646,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 break;
             case ClearMode.All:
             case ClearMode.AllAndScrollback:
-                var visibleRelativeKgpGraphIds = mode == ClearMode.All
+                var visibleRelativeKgpGraphIds = mode == ClearMode.All && _kgpGraphicsState.ActivePlacements.Count != 0
                     ? CaptureActiveKgpPlacementsForMutation()
                         .Where(placement => placement.RenderGeometry is null)
                         .Select(placement => placement.GraphId)
@@ -4597,11 +4658,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 {
                     _kgpGraphicsState.RemoveActiveRelativePlacementsByGraphId(
                         visibleRelativeKgpGraphIds);
-                    var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-                        ? []
-                        : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
                     _kgpGraphicsState.ClearActiveViewport(
-                        historyRows,
+                        GetActiveHistoryRows(),
                         Capabilities.CellPixelHeight);
                     // Sixel has no relative-placement graph concept, so ED
                     // (without scrollback) simply clears the active screen's
@@ -4646,7 +4704,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 effectiveRight == _width - 1 ? _width : effectiveRight, respectProtection);
         
         var eraseCell = CreateEraseCell();
-        int clearedCount = 0;
+        int lastColumn = Math.Min(effectiveRight, _width - 1);
         switch (mode)
         {
             case ClearMode.ToEnd:
@@ -4656,25 +4714,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     if (!respectProtection || !IsProtectedCell(_cursorY, _cursorX - 1))
                     {
                         SetCell(_cursorY, _cursorX - 1, eraseCell, impacts);
-                        clearedCount++;
                     }
                 }
-                for (int x = _cursorX; x <= effectiveRight && x < _width; x++)
-                {
-                    if (respectProtection && IsProtectedCell(_cursorY, x))
-                        continue;
-                    SetCell(_cursorY, x, eraseCell, impacts);
-                    clearedCount++;
-                }
+                FillScreenCells(_cursorY, _cursorX, lastColumn, eraseCell, impacts, respectProtection);
                 break;
             case ClearMode.ToStart:
-                for (int x = effectiveLeft; x <= _cursorX && x < _width; x++)
-                {
-                    if (respectProtection && IsProtectedCell(_cursorY, x))
-                        continue;
-                    SetCell(_cursorY, x, eraseCell, impacts);
-                    clearedCount++;
-                }
+                FillScreenCells(_cursorY, effectiveLeft, Math.Min(_cursorX, _width - 1), eraseCell, impacts,
+                    respectProtection);
                 // If cursor stopped on the leading half of a wide char, also clear continuation
                 if (_cursorX + 1 <= effectiveRight && _cursorX + 1 < _width &&
                     _screenBuffer[_cursorY, _cursorX + 1].Character == "")
@@ -4682,18 +4728,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     if (!respectProtection || !IsProtectedCell(_cursorY, _cursorX + 1))
                     {
                         SetCell(_cursorY, _cursorX + 1, eraseCell, impacts);
-                        clearedCount++;
                     }
                 }
                 break;
             case ClearMode.All:
-                for (int x = effectiveLeft; x <= effectiveRight && x < _width; x++)
-                {
-                    if (respectProtection && IsProtectedCell(_cursorY, x))
-                        continue;
-                    SetCell(_cursorY, x, eraseCell, impacts);
-                    clearedCount++;
-                }
+                FillScreenCells(_cursorY, effectiveLeft, lastColumn, eraseCell, impacts, respectProtection);
                 break;
         }
     }
@@ -4765,11 +4804,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         if (index >= text.Length)
             return "";
             
-        var enumerator = StringInfo.GetTextElementEnumerator(text, index);
-        if (enumerator.MoveNext())
+        var length = StringInfo.GetNextTextElementLength(text.AsSpan(index));
+        if (length > 0)
         {
-            var grapheme = (string)enumerator.Current;
-            
+            var grapheme = text.AsSpan(index, length);
+
             // Terminal-specific grapheme splitting: .NET's Unicode grapheme clustering
             // gives Fitzpatrick skin tone modifiers (U+1F3FB–1F3FF) the property
             // Grapheme_Cluster_Break=Extend, which causes them to combine with ANY
@@ -4778,28 +4817,25 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             // not a modifier base (e.g., a quote mark, letter, or non-person emoji),
             // the skin tone modifier should be treated as a standalone character.
             // This matches Ghostty, kitty, and other conformant terminals.
-            if (grapheme.EnumerateRunes().Count() > 1)
+            Rune.DecodeFromUtf16(grapheme, out var baseRune, out var baseLength);
+            if (length > baseLength)
             {
-                var runes = grapheme.EnumerateRunes().ToArray();
-                var baseRune = runes[0];
-                
                 // Check if any subsequent rune is a Fitzpatrick modifier
                 // following a non-Emoji_Modifier_Base
-                for (int r = 1; r < runes.Length; r++)
+                var splitLen = baseLength;
+                foreach (var rune in grapheme[baseLength..].EnumerateRunes())
                 {
-                    if (DisplayWidth.IsFitzpatrickModifier(runes[r].Value) &&
+                    if (DisplayWidth.IsFitzpatrickModifier(rune.Value) &&
                         !DisplayWidth.IsEmojiModifierBase(baseRune.Value))
                     {
                         // Split: return only the base character(s) before the modifier.
                         // The modifier will be picked up as its own grapheme on the
                         // next iteration.
-                        int splitLen = 0;
-                        for (int s = 0; s < r; s++)
-                            splitLen += runes[s].Utf16SequenceLength;
-                        return grapheme[..splitLen];
+                        return Surfaces.GraphemeStringCache.Get(grapheme[..splitLen]);
                     }
+                    splitLen += rune.Utf16SequenceLength;
                 }
-                
+
                 // Terminal-specific variation selector splitting: .NET clusters
                 // VS15 (U+FE0E) and VS16 (U+FE0F) with any preceding character,
                 // but terminal emulators process variation selectors retroactively —
@@ -4813,9 +4849,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 //   Keep intact — VS16 is part of a valid emoji sequence.
                 // - VS15 after any base: Split so handler can narrow emoji.
                 //   Non-emoji bases won't be affected (handler is a no-op).
-                if (runes.Length >= 2 && (runes[1].Value == 0xFE0E || runes[1].Value == 0xFE0F))
+                if (grapheme[baseLength] is '\uFE0E' or '\uFE0F')
                 {
-                    bool isVS16 = runes[1].Value == 0xFE0F;
+                    bool isVS16 = grapheme[baseLength] == '\uFE0F';
                     
                     if (isVS16)
                     {
@@ -4823,18 +4859,18 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                         if (!DisplayWidth.HasEmojiProperty(baseRune.Value) &&
                             !DisplayWidth.IsSmpEmoji(baseRune.Value))
                         {
-                            return grapheme[..baseRune.Utf16SequenceLength];
+                            return Surfaces.GraphemeStringCache.Get(grapheme[..baseLength]);
                         }
                     }
                     else
                     {
                         // Always split VS15 for retroactive handling
-                        return grapheme[..baseRune.Utf16SequenceLength];
+                        return Surfaces.GraphemeStringCache.Get(grapheme[..baseLength]);
                     }
                 }
             }
             
-            return grapheme;
+            return Surfaces.GraphemeStringCache.Get(grapheme);
         }
         return text[index].ToString();
     }
@@ -4900,14 +4936,15 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         
         // Always save the main screen buffer for internal state (needed for snapshots)
         // and for presentation adapters that don't handle alternate screen natively
-        _savedMainScreenBuffer = _screenBuffer.Clone();
+        _savedMainScreenBuffer = _screenBuffer;
+        _screenBuffer = new TerminalScreenBuffer(_width, _height);
         
         _kgpGraphicsState.EnterAlternateScreen();
         _sixelGraphicsState.EnterAlternateScreen();
         SaveMainTextCoordinates();
-        InvalidateTextCoordinates();
         _inAlternateScreen = true;
-        
+        InvalidateTextCoordinates();
+
         // If the presentation handles alternate screen natively, the real terminal
         // will clear on entry. We just need to update our internal buffer.
         // If not, we need to generate impacts so the presentation layer sees the clear.
@@ -5005,12 +5042,21 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 anchor.RowId = null;
         }
         InvalidateTextAnchorRetention();
+        var takesOver = savedWidth == _width && savedHeight == _height && CanWriteCellSpans(restoreImpacts);
+        if (takesOver)
+        {
+            _screenBuffer.ReleaseHyperlinks();
+            _screenBuffer = savedBuffer;
+        }
         for (int y = 0; y < restoreHeight; y++)
         {
-            _screenBuffer.SetRendition(y, savedBuffer.GetRendition(y));
-            for (int x = 0; x < restoreWidth; x++)
-                SetCell(y, x, savedBuffer[y, x], restoreImpacts);
-            var edge = _screenBuffer[y, _width - 1];
+            if (!takesOver)
+            {
+                _screenBuffer.SetRendition(y, savedBuffer.GetRendition(y));
+                for (int x = 0; x < restoreWidth; x++)
+                    SetCell(y, x, savedBuffer[y, x], restoreImpacts);
+            }
+            var edge = _screenBuffer.Peek(y, _width - 1);
             if (restoreWidth == _width && !string.IsNullOrEmpty(edge.Character) &&
                 DisplayWidth.GetGraphemeWidth(edge.Character) > 1)
                 SetCell(y, _width - 1, TerminalCell.Empty, restoreImpacts);
@@ -5070,20 +5116,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             return;
         }
 
-        var parts = parameters.Split(';');
-        for (int i = 0; i < parts.Length; i++)
+        var position = 0;
+        while (TryReadSgrPart(parameters, ref position, out var part))
         {
-            var part = parts[i];
-            
-            // Check for colon-separated sub-parameters (e.g., "4:3", "38:2:0:1:2:3")
-            if (part.Contains(':'))
+            if (!TryParseSgrNumber(part, out var code))
             {
-                ProcessSgrWithSubParams(part);
+                // Check for colon-separated sub-parameters (e.g., "4:3", "38:2:0:1:2:3").
+                // A part with a colon never parses as a number.
+                if (part.Contains(':'))
+                    ProcessSgrWithSubParams(part);
                 continue;
             }
-            
-            if (!int.TryParse(part, out var code))
-                continue;
 
             switch (code)
             {
@@ -5177,65 +5220,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     _currentBackground = BrightColorFromCode(code - 100);
                     break;
                 case 38:
-                    if (i + 2 < parts.Length && parts[i + 1] == "5")
-                    {
-                        if (int.TryParse(parts[i + 2], out var colorIndex))
-                        {
-                            _currentForeground = Color256FromIndex(colorIndex);
-                        }
-                        i += 2;
-                    }
-                    else if (i + 4 < parts.Length && parts[i + 1] == "2")
-                    {
-                        if (int.TryParse(parts[i + 2], out var r) &&
-                            int.TryParse(parts[i + 3], out var g) &&
-                            int.TryParse(parts[i + 4], out var b))
-                        {
-                            _currentForeground = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
-                        }
-                        i += 4;
-                    }
+                    if (TryReadSgrExtendedColor(parameters, ref position, out var foreground))
+                        _currentForeground = foreground;
                     break;
                 case 48:
-                    if (i + 2 < parts.Length && parts[i + 1] == "5")
-                    {
-                        if (int.TryParse(parts[i + 2], out var colorIndex))
-                        {
-                            _currentBackground = Color256FromIndex(colorIndex);
-                        }
-                        i += 2;
-                    }
-                    else if (i + 4 < parts.Length && parts[i + 1] == "2")
-                    {
-                        if (int.TryParse(parts[i + 2], out var r) &&
-                            int.TryParse(parts[i + 3], out var g) &&
-                            int.TryParse(parts[i + 4], out var b))
-                        {
-                            _currentBackground = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
-                        }
-                        i += 4;
-                    }
+                    if (TryReadSgrExtendedColor(parameters, ref position, out var background))
+                        _currentBackground = background;
                     break;
                 case 58:
                     // Underline color (semicolon syntax)
-                    if (i + 2 < parts.Length && parts[i + 1] == "5")
-                    {
-                        if (int.TryParse(parts[i + 2], out var colorIndex))
-                        {
-                            _currentUnderlineColor = Color256FromIndex(colorIndex);
-                        }
-                        i += 2; // 58;5;N
-                    }
-                    else if (i + 4 < parts.Length && parts[i + 1] == "2")
-                    {
-                        if (int.TryParse(parts[i + 2], out var r) &&
-                            int.TryParse(parts[i + 3], out var g) &&
-                            int.TryParse(parts[i + 4], out var b))
-                        {
-                            _currentUnderlineColor = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
-                        }
-                        i += 4; // 58;2;R;G;B
-                    }
+                    if (TryReadSgrExtendedColor(parameters, ref position, out var underlineColor))
+                        _currentUnderlineColor = underlineColor;
                     break;
                 case 59: // Default underline color
                     _currentUnderlineColor = null;
@@ -5243,22 +5238,112 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             }
         }
     }
-    
+
+    /// <summary>
+    /// Reads the part at <paramref name="position"/> and moves the position past its semicolon.
+    /// The parts are those of <c>Split(';')</c>, so empty parts count, also a trailing one.
+    /// </summary>
+    private static bool TryReadSgrPart(string parameters, ref int position, out ReadOnlySpan<char> part)
+    {
+        if (position > parameters.Length)
+        {
+            part = default;
+            return false;
+        }
+
+        var end = position;
+        while (end < parameters.Length && parameters[end] != ';')
+            end++;
+
+        part = parameters.AsSpan(position, end - position);
+        position = end + 1;
+        return true;
+    }
+
+    /// <summary>
+    /// Parses a number with the result of <c>int.TryParse</c>, which also accepts signs and
+    /// surrounding whitespace. Plain digits skip its culture lookup.
+    /// </summary>
+    private static bool TryParseSgrNumber(ReadOnlySpan<char> text, out int value)
+    {
+        // Nine digits cannot overflow.
+        if (text.Length is 0 or > 9)
+            return int.TryParse(text, out value);
+
+        var number = 0;
+        foreach (var ch in text)
+        {
+            if (!char.IsAsciiDigit(ch))
+                return int.TryParse(text, out value);
+            number = number * 10 + (ch - '0');
+        }
+
+        value = number;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the parts that follow code 38, 48 or 58: <c>5;N</c> or <c>2;R;G;B</c>.
+    /// Complete color parts are consumed even if a number is invalid. Otherwise the position
+    /// stays, and the parts count as codes of their own.
+    /// </summary>
+    private static bool TryReadSgrExtendedColor(string parameters, ref int position, out Hex1bColor color)
+    {
+        color = default;
+        var next = position;
+        if (!TryReadSgrPart(parameters, ref next, out var colorType))
+            return false;
+
+        if (colorType is "5")
+        {
+            if (!TryReadSgrPart(parameters, ref next, out var indexPart))
+                return false;
+
+            position = next;
+            if (!TryParseSgrNumber(indexPart, out var colorIndex))
+                return false;
+
+            color = Color256FromIndex(colorIndex);
+            return true;
+        }
+
+        if (colorType is "2")
+        {
+            if (!TryReadSgrPart(parameters, ref next, out var redPart) ||
+                !TryReadSgrPart(parameters, ref next, out var greenPart) ||
+                !TryReadSgrPart(parameters, ref next, out var bluePart))
+                return false;
+
+            position = next;
+            if (!TryParseSgrNumber(redPart, out var r) ||
+                !TryParseSgrNumber(greenPart, out var g) ||
+                !TryParseSgrNumber(bluePart, out var b))
+                return false;
+
+            color = Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b);
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Processes an SGR parameter that contains colon-separated sub-parameters.
     /// Examples: "4:3" (curly underline), "38:2:0:1:2:3" (RGB fg with colorspace),
     /// "48:2::1:2:3" (RGB bg, empty colorspace), "58:2:1:2:3" (underline color).
     /// </summary>
-    private void ProcessSgrWithSubParams(string part)
+    private void ProcessSgrWithSubParams(ReadOnlySpan<char> part)
     {
-        var subs = part.Split(':');
-        if (subs.Length < 1 || !int.TryParse(subs[0], out var code))
+        // At most six sub-parameters are read. The seventh range takes all that follow.
+        Span<Range> subs = stackalloc Range[7];
+        subs = subs[..part.Split(subs, ':')];
+        if (subs.Length < 1 || !TryParseSgrNumber(part[subs[0]], out var code))
             return;
         
         switch (code)
         {
             case 4: // Underline with style sub-parameter
-                if (subs.Length >= 2 && int.TryParse(subs[1], out var underlineStyle))
+                if (subs.Length >= 2 && TryParseSgrNumber(part[subs[1]], out var underlineStyle))
                 {
                     if (underlineStyle == 0)
                     {
@@ -5284,7 +5369,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             case 38: // Foreground extended color (colon syntax)
             case 48: // Background extended color (colon syntax)
             case 58: // Underline color (colon syntax)
-                ProcessExtendedColorColon(code, subs);
+                ProcessExtendedColorColon(code, part, subs);
                 break;
         }
     }
@@ -5293,18 +5378,18 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// Processes extended color with colon sub-parameters.
     /// Formats: code:2:colorspace:R:G:B or code:2::R:G:B or code:2:R:G:B or code:5:N
     /// </summary>
-    private void ProcessExtendedColorColon(int code, string[] subs)
+    private void ProcessExtendedColorColon(int code, ReadOnlySpan<char> part, ReadOnlySpan<Range> subs)
     {
         if (subs.Length < 2)
             return;
-            
-        if (!int.TryParse(subs[1], out var colorType))
+
+        if (!TryParseSgrNumber(part[subs[1]], out var colorType))
             return;
             
         if (colorType == 5 && subs.Length >= 3)
         {
             // 256-color: code:5:N
-            if (int.TryParse(subs[2], out var idx))
+            if (TryParseSgrNumber(part[subs[2]], out var idx))
             {
                 var color = Color256FromIndex(idx);
                 ApplyExtendedColor(code, color);
@@ -5316,17 +5401,17 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             // Try to find R,G,B — they're the last 3 numeric values
             int r, g, b;
             if (subs.Length >= 6 && 
-                int.TryParse(subs[3], out r) && 
-                int.TryParse(subs[4], out g) && 
-                int.TryParse(subs[5], out b))
+                TryParseSgrNumber(part[subs[3]], out r) &&
+                TryParseSgrNumber(part[subs[4]], out g) &&
+                TryParseSgrNumber(part[subs[5]], out b))
             {
                 // code:2:colorspace:R:G:B (6 sub-params)
                 ApplyExtendedColor(code, Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b));
             }
             else if (subs.Length >= 5 && 
-                     int.TryParse(subs[2], out r) && 
-                     int.TryParse(subs[3], out g) && 
-                     int.TryParse(subs[4], out b))
+                     TryParseSgrNumber(part[subs[2]], out r) &&
+                     TryParseSgrNumber(part[subs[3]], out g) &&
+                     TryParseSgrNumber(part[subs[4]], out b))
             {
                 // code:2:R:G:B (5 sub-params, no colorspace)
                 ApplyExtendedColor(code, Hex1bColor.FromRgb((byte)r, (byte)g, (byte)b));
@@ -5573,32 +5658,32 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     
     private long CaptureRowToScrollback(int row)
     {
-        var cells = new TerminalCell[_width];
-        for (int x = 0; x < _width; x++)
-        {
-            cells[x] = _screenBuffer[row, x];
-        }
-
-        var timestamp = _timeProvider.GetUtcNow();
+        var cells = _screenBuffer.WrittenCells(row, out var blank);
         EnsureTextRows();
         var textRowId = _textScreenRowIds[row];
-        var push = _scrollbackBuffer!.PushWithIdentity(cells, _width, timestamp, _screenBuffer.GetRendition(row));
-        _textHistoryRowIds[push.RowId] = textRowId;
+        var push = _scrollbackBuffer!.PushWithIdentity(
+            cells, _width - cells.Length, blank, _width, _outputTime, _screenBuffer.GetRendition(row), textRowId);
         RetainTextAnchorsInHistory(textRowId);
-        _scrollbackCallback?.Invoke(new ScrollbackRowEventArgs(this, cells, _width, timestamp));
+        if (_scrollbackCallback is { } callback)
+        {
+            var screen = _screenBuffer;
+            callback(new ScrollbackRowEventArgs(this, screen.Row(row).ToArray(), _width, _outputTime));
+            // A reentrant resize can remap anchors to a screen row the pending scroll will drop.
+            if (!ReferenceEquals(screen, _screenBuffer))
+                InvalidateTextAnchorRetention();
+        }
         return push.RowId;
     }
 
     private void OnScrollbackRowPruned(ScrollbackPrunedRow pruned)
     {
-        if (_textHistoryRowIds.TryGetValue(pruned.RowId, out var rowId) ||
-            (_savedMainTextHistoryRowIds?.TryGetValue(pruned.RowId, out rowId) ?? false))
+        if (pruned.TextRowId != 0)
             foreach (var anchor in _textAnchors)
-                if (!anchor.Alternate && anchor.RowId == rowId)
+                if (!anchor.Alternate && anchor.RowId == pruned.TextRowId)
+                {
                     anchor.RowId = null;
-        _savedMainTextHistoryRowIds?.Remove(pruned.RowId);
-        _textHistoryRowIds.Remove(pruned.RowId);
-        InvalidateTextAnchorRetention();
+                    InvalidateTextAnchorRetention();
+                }
         CollectExpiredTextAnchors();
         if (pruned.Reason == ScrollbackPruneReason.Clear)
         {
@@ -5770,15 +5855,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         var eraseCell = CreateEraseCell();
 
         for (var y = top; y <= bottom; y++)
-        {
-            for (var x = left; x <= right; x++)
-            {
-                if (token.Selective && IsProtectedCell(y, x))
-                    continue;
-
-                SetCell(y, x, eraseCell, impacts);
-            }
-        }
+            FillScreenCells(y, left, right, eraseCell, impacts, token.Selective);
     }
     
     private void DeleteCharacters(int count, List<CellImpact>? impacts = null)
@@ -5824,18 +5901,22 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
         
         ShiftTextAnchorsInRow(row, column, rightEdge, count, insert: false);
-        for (int x = column; x < rightEdge - count; x++)
-        {
-            var cellFromRight = _screenBuffer[row, x + count];
-            cellFromRight.TrackedHyperlink?.AddRef();
-            SetCell(row, x, cellFromRight, impacts);
-        }
-        
-        // Fill the right edge with blanks
         var eraseCell = CreateEraseCell();
-        for (int x = rightEdge - count; x < rightEdge; x++)
+        if (CanWriteCellSpans(impacts))
         {
-            SetCell(row, x, eraseCell, impacts);
+            _screenBuffer.ShiftCells(row, column, rightEdge, count, toRight: false, eraseCell);
+        }
+        else
+        {
+            for (int x = column; x < rightEdge - count; x++)
+            {
+                var cellFromRight = _screenBuffer[row, x + count];
+                cellFromRight.TrackedHyperlink?.AddRef();
+                SetCell(row, x, cellFromRight, impacts);
+            }
+
+            // Fill the right edge with blanks
+            FillScreenCells(row, rightEdge - count, rightEdge - 1, eraseCell, impacts);
         }
         
         // Clean up wide char orphans after shift and erasure:
@@ -5925,6 +6006,12 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         
         // Shift characters right
         ShiftTextAnchorsInRow(row, column, rightEdge, count, insert: true, printing: printing);
+        var eraseCell2 = CreateEraseCell();
+        if (CanWriteCellSpans(impacts))
+        {
+            _screenBuffer.ShiftCells(row, column, rightEdge, count, toRight: true, eraseCell2);
+            return;
+        }
         for (int x = rightEdge - 1; x >= column + count; x--)
         {
             var cellFromLeft = _screenBuffer[row, x - count];
@@ -5933,11 +6020,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
         
         // Insert blanks at cursor position
-        var eraseCell2 = CreateEraseCell();
-        for (int x = column; x < column + count && x < rightEdge; x++)
-        {
-            SetCell(row, x, eraseCell2, impacts);
-        }
+        FillScreenCells(row, column, column + count - 1, eraseCell2, impacts);
     }
     
     private void EraseCharacters(int count, List<CellImpact>? impacts = null)
@@ -5980,13 +6063,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             }
         }
         
-        var eraseCell = CreateEraseCell();
-        for (int x = _cursorX; x < _cursorX + count; x++)
-        {
-            if (respectProtection && IsProtectedCell(_cursorY, x))
-                continue;
-            SetCell(_cursorY, x, eraseCell, impacts);
-        }
+        FillScreenCells(_cursorY, _cursorX, _cursorX + count - 1, CreateEraseCell(), impacts, respectProtection);
     }
     
     private bool RepeatLastCharacter(int count, List<CellImpact>? impacts)
@@ -6004,6 +6081,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             if (!WriteGrapheme(_lastPrintedCell.Character, graphemeWidth, impacts,
                 source: _lastPrintedCell with { TrackedHyperlink = null }))
                 return false;
+            if (graphemeWidth == 1 && CanWriteCellSpans(impacts))
+                i += RepeatLastCell(count - i - 1);
         }
 
         return true;
@@ -6285,7 +6364,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         // glyph cells for text-grid compatibility; the placement (not the
         // cell) now owns the raster reference.
         var sequence = ++_writeSequence;
-        var writtenAt = _timeProvider.GetUtcNow();
+        var writtenAt = _outputTime;
 
         // Only the visible intersection is walked. A placement may declare an
         // enormous extent (a geometry-only frame can declare hundreds of millions of
@@ -6336,12 +6415,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             var logicalLast = (int)Math.Min(lastColumn / columnScale, LineWidth(y) - 1);
             if (logicalLast < logicalFirst)
                 continue;
-            if (logicalFirst > 0 && _screenBuffer[y, logicalFirst].Character == "" &&
-                DisplayWidth.GetGraphemeWidth(_screenBuffer[y, logicalFirst - 1].Character) > 1)
+            if (logicalFirst > 0 &&
+                IsGraphemeContinuation(in _screenBuffer[y, logicalFirst - 1], in _screenBuffer[y, logicalFirst]))
                 SetCell(y, logicalFirst - 1, TerminalCell.Empty, impacts, damageSixel: false);
-            if (logicalLast >= logicalFirst && logicalLast + 1 < LineWidth(y) &&
-                DisplayWidth.GetGraphemeWidth(_screenBuffer[y, logicalLast].Character) > 1 &&
-                _screenBuffer[y, logicalLast + 1].Character == "")
+            if (logicalLast + 1 < LineWidth(y) &&
+                IsGraphemeContinuation(in _screenBuffer[y, logicalLast], in _screenBuffer[y, logicalLast + 1]))
                 SetCell(y, logicalLast + 1, TerminalCell.Empty, impacts, damageSixel: false);
             for (var x = logicalFirst; x <= logicalLast; x++)
             {
@@ -7376,30 +7454,33 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// Returns (completeText, incompleteSequence) where incompleteSequence
     /// should be prepended to the next chunk of data.
     /// </summary>
-    private static (string completeText, string incompleteSequence) ExtractIncompleteEscapeSequence(
-        string text,
-        bool recognizeC1Dcs = true)
+    private static (string completeText, string incompleteSequence) ExtractIncompleteEscapeSequence(string text)
     {
         if (string.IsNullOrEmpty(text))
             return (text, "");
 
-        var incompleteStart = FindTrailingIncompleteEscapeSequenceStart(text, recognizeC1Dcs);
+        var incompleteStart = FindTrailingIncompleteEscapeSequenceStart(text, recognizeC1Dcs: true);
         return incompleteStart < 0
             ? (text, "")
             : (text[..incompleteStart], text[incompleteStart..]);
     }
 
     private static int FindTrailingIncompleteEscapeSequenceStart(
-        string text,
+        ReadOnlySpan<char> text,
         bool recognizeC1Dcs)
     {
         for (int i = 0; i < text.Length; i++)
         {
-            if (!IsEscapeSequenceIntroducer(text[i], recognizeC1Dcs))
+            // The same characters as in IsEscapeSequenceIntroducer.
+            var offset = recognizeC1Dcs
+                ? text[i..].IndexOfAny("\x1b\x90\x9d\x9f")
+                : text[i..].IndexOfAny('\x1b', '\x9d', '\x9f');
+            if (offset < 0)
             {
-                continue;
+                break;
             }
 
+            i += offset;
             if (TryFindEscapeSequenceEnd(text, i, out var endExclusive))
             {
                 i = endExclusive - 1;
@@ -7415,7 +7496,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private static bool IsEscapeSequenceIntroducer(char c, bool recognizeC1Dcs)
         => c is '\x1b' or '\x9d' or '\x9f' || recognizeC1Dcs && c == '\x90';
 
-    private static bool TryFindEscapeSequenceEnd(string text, int start, out int endExclusive)
+    private static bool TryFindEscapeSequenceEnd(ReadOnlySpan<char> text, int start, out int endExclusive)
     {
         endExclusive = start + 1;
 
@@ -7429,7 +7510,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         };
     }
 
-    private static bool TryFindEscapeSequenceEndAfterEsc(string text, int start, out int endExclusive)
+    private static bool TryFindEscapeSequenceEndAfterEsc(ReadOnlySpan<char> text, int start, out int endExclusive)
     {
         endExclusive = start + 1;
 
@@ -7468,7 +7549,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
     }
 
-    private static bool TryFindCsiTerminator(string text, int start, out int endExclusive)
+    private static bool TryFindCsiTerminator(ReadOnlySpan<char> text, int start, out int endExclusive)
     {
         for (int i = start; i < text.Length; i++)
         {
@@ -7484,7 +7565,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         return false;
     }
 
-    private static bool TryFindStringTerminator(string text, int start, bool allowBellTerminator, out int endExclusive)
+    private static bool TryFindStringTerminator(ReadOnlySpan<char> text, int start, bool allowBellTerminator, out int endExclusive)
     {
         for (int i = start; i < text.Length; i++)
         {
@@ -7549,11 +7630,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                     return _kgpGraphicsState.ActivePlacements.ToList();
                 }
 
-                var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-                    ? []
-                    : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
                 return _kgpGraphicsState.CaptureActiveSnapshot(
-                    historyRows,
+                    GetActiveHistoryRows(),
                     selectedHistoryCount: 0,
                     _screenBuffer.Cells,
                     _width,
@@ -8462,7 +8540,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             new KgpTerminalGraphicsState.DeletionContext(
                 _cursorY,
                 _cursorX * (_screenBuffer.GetRendition(_cursorY) == LineRendition.SingleWidth ? 1 : 2),
-                GetKgpDeletionHistoryRows,
+                GetActiveHistoryRows,
                 _screenBuffer.Cells,
                 _width,
                 _height,
@@ -8578,19 +8656,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
     }
 
-    private IReadOnlyList<ScrollbackEntry> GetKgpDeletionHistoryRows()
-        => _inAlternateScreen || _scrollbackBuffer is null
-            ? []
-            : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
+    private IReadOnlyList<ScrollbackEntry> GetActiveHistoryRows()
+        => _inAlternateScreen || _scrollbackBuffer is null ? [] : _scrollbackBuffer;
 
     private HashSet<uint> CaptureVisibleKgpImageIdsUnsafe(
         int selectedHistoryCount)
     {
-        var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-            ? []
-            : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
         var snapshot = _kgpGraphicsState.CaptureActiveSnapshot(
-            historyRows,
+            GetActiveHistoryRows(),
             selectedHistoryCount,
             _screenBuffer.Cells,
             _width,
@@ -8619,11 +8692,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
 
     private IReadOnlyList<KgpPlacement> CaptureActiveKgpPlacementsForMutation()
     {
-        var historyRows = _inAlternateScreen || _scrollbackBuffer is null
-            ? []
-            : _scrollbackBuffer.GetEntries(_scrollbackBuffer.Count);
         return _kgpGraphicsState.CaptureActiveSnapshot(
-            historyRows,
+            GetActiveHistoryRows(),
             selectedHistoryCount: 0,
             _screenBuffer.Cells,
             _width,

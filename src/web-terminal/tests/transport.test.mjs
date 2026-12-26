@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { LIMITS } from "../.build/protocol.js";
 import { WebTerminal } from "../.build/web-terminal.js";
 import { createWebSocketTransport } from "../.build/websocket-transport.js";
 import { browser, Element, frame, mounting, present } from "./fixtures/browser.mjs";
@@ -32,6 +33,25 @@ test("URL convenience and explicit WebSocket transport use the same worker confi
       "WebSocket data never bridges through the host");
     terminal.dispose();
   }
+});
+
+test("WebSocket transport sends the largest command and the control after it, then fails", async t => {
+  const sent = [];
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  globalThis.WebSocket = class extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    bufferedAmount = 0;
+    constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+    send(control) { sent.push(control.length); this.bufferedAmount += control.length; }
+    close() {}
+  };
+  const connection = await createWebSocketTransport("ws://example.test/").connect({ signal: new AbortController().signal });
+  connection.send("x".repeat(LIMITS.commandBytes));
+  connection.send("x");
+  assert.throws(() => connection.send("x"), /8 MiB/);
+  assert.deepEqual(sent, [LIMITS.commandBytes, 1]);
 });
 
 async function customView(t, options = {}, connect) {
@@ -118,6 +138,20 @@ test("Custom live transport bridges controls and frames without a WebSocket; ACK
   assert.equal(live.disposals, 1);
   assert.equal(live.context.signal.aborted, true);
   await assert.rejects(live.context.onFrame(frame()), /disposed|closed|abort/i);
+});
+
+test("Custom live transport gets commands of the page in order, without the way through the worker", async t => {
+  const live = await customView(t);
+  await live.context.onFrame(frame({ title: "ready" }));
+  await live.worker.request("draw");
+  const terminal = await live.promise;
+  terminal.paste("one");
+  terminal.paste("two");
+  terminal.resync();
+  await live.waitControl("resync");
+  assert.deepEqual(live.commands.filter(command => command.type !== "ack"),
+    [{ type: "paste", text: "one" }, { type: "paste", text: "two" }, { type: "resync" }]);
+  assert.equal(live.worker.inputs.some(input => input.type === "command"), false);
 });
 
 test("Custom close reports no fabricated WebSocket status, including before mounting", async t => {

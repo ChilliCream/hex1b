@@ -65,7 +65,7 @@ public class Hwt1ReadOnlyTests
     [DataRow("""{"type":"mouse","action":"invalid"}""", typeof(InvalidDataException))]
     [DataRow("""{"type":"mouse","action":"down","button":"left","x":-1,"y":0}""", typeof(InvalidDataException))]
     [DataRow("""{"type":"resize","columns":0,"rows":10}""", typeof(InvalidDataException))]
-    [DataRow("""{"type":"requestPrimary","columns":20,"rows":101}""", typeof(InvalidDataException))]
+    [DataRow("""{"type":"requestPrimary","columns":20,"rows":257}""", typeof(InvalidDataException))]
     [DataRow("""{"type":"ack","revision":1}""", typeof(InvalidDataException))]
     [DataRow("""{"type":"ack","revision":"1"}""", typeof(InvalidOperationException))]
     [DataRow("""{"type":"selection","action":"invalid","requestId":1}""", typeof(InvalidDataException))]
@@ -98,7 +98,7 @@ public class Hwt1ReadOnlyTests
         await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
             .WithPresentation(view).WithDimensions(20, 10).Build();
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            view.HandleMessageAsync(new byte[64 * 1024 + 1]));
+            view.HandleMessageAsync(new byte[8 * 1024 * 1024 + 1]));
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
             view.HandleMessageAsync("""{"type":"input","text":"blocked"}"""u8.ToArray(),
                 new CancellationToken(canceled: true)));

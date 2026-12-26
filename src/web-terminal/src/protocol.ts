@@ -6,7 +6,7 @@ import { validateProgramStatus } from "./program-status.js";
 
 // Binary validation is deliberately independent of the GPU and the transport.
 export const LIMITS = Object.freeze({
-  commandBytes: 64 * 1024,
+  commandBytes: 8 * 1024 * 1024,
   frameBytes: 96 * 1024 * 1024,
   metadataBytes: 8 * 1024 * 1024,
   titleUnits: 4096,
@@ -22,7 +22,7 @@ const utf8Encoder = new TextEncoder();
 
 export function assertCommandSize(command: unknown): void {
   if (utf8Encoder.encode(JSON.stringify(command)).byteLength > LIMITS.commandBytes)
-    throw new RangeError("Terminal input exceeds the 64 KiB message limit. Send a smaller amount of text.");
+    throw new RangeError("Terminal input exceeds the 8 MiB message limit. Send a smaller amount of text.");
 }
 
 function integer(value: unknown, name: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
@@ -67,6 +67,8 @@ export function validateHistory(history: unknown, columns: number, rows: number)
   array(history.rowIds, "viewport row ids", rows);
   if (history.rowIds.length !== rows || new Set(history.rowIds).size !== rows) throw new Error("Invalid viewport row ids");
   for (const id of history.rowIds) rowId(id, "viewport row id");
+  if (history.topContinues !== undefined && history.topContinues !== null && typeof history.topContinues !== "boolean")
+    throw new Error("Invalid top row continuation");
   const selection = history.selection;
   if (!isRecord(selection) || typeof selection.status !== "string" ||
       !["none", "valid", "invalidated"].includes(selection.status)) throw new Error("Invalid selection status");
@@ -87,6 +89,12 @@ export function validateHistory(history: unknown, columns: number, rows: number)
     if (!isRecord(history.copy)) throw new Error("Missing copy metadata");
     integer(history.copy.requestId, "copy request id", 1);
     validateSelectionText(history.copy);
+  }
+  if (history.find !== undefined && history.find !== null) {
+    if (!isRecord(history.find)) throw new Error("Missing find metadata");
+    integer(history.find.requestId, "find request id", 1);
+    const count = integer(history.find.count, "find match count", 0, 2147483647);
+    integer(history.find.index, "find match index", count === 0 ? -1 : 0, count - 1);
   }
   if (history.markers !== undefined) {
     array(history.markers, "history markers", LIMITS.metadataBytes / 48);

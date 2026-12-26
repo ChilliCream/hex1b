@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Hex1b.Tokens;
 
 namespace Hex1b.Tests;
@@ -214,6 +215,222 @@ public class ScrollbackBufferTests
 
         var lines = buffer.GetLines(1);
         Assert.AreEqual(ts, lines[0].Timestamp);
+    }
+
+    [TestMethod]
+    public void FirstRowContinues_FollowsTheLastRowThatLeft()
+    {
+        var buffer = CreateBuffer(1);
+        var wrapped = MakeRow("A");
+        wrapped[^1] = wrapped[^1] with { Attributes = CellAttributes.SoftWrap };
+
+        buffer.Push(wrapped, 10, DateTimeOffset.UtcNow);
+        Assert.IsFalse(buffer.FirstRowContinues);
+        buffer.Push(MakeRow("B"), 10, DateTimeOffset.UtcNow);
+        Assert.IsTrue(buffer.FirstRowContinues);
+        buffer.Clear();
+        Assert.IsFalse(buffer.FirstRowContinues);
+    }
+
+    [TestMethod]
+    public void StoredRow_KeepsEveryValueOfItsCells()
+    {
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => { });
+        var written = new DateTimeOffset(2026, 1, 15, 10, 30, 0, TimeSpan.FromHours(1));
+        var red = Theming.Hex1bColor.FromStandard(1, 200, 0, 0);
+        TerminalCell[][] rows =
+        [
+            MakeRow("plain text"),
+            MakeRow(""),
+            [
+                new("a", red, null, CellAttributes.Bold, 5, written),
+                new("b", red, null, CellAttributes.Bold, 6, written),
+                new("c", Theming.Hex1bColor.FromRgb(200, 0, 0), null, CellAttributes.Bold, 7, written),
+                new("d", null, Theming.Hex1bColor.Default, CellAttributes.None, 7, written.AddTicks(1)),
+                new(" ", null, Theming.Hex1bColor.Black, CellAttributes.None, 3, written)
+            ],
+            [
+                new("\u754c", null, null, CellAttributes.None, 8, written, link),
+                new("", null, null, CellAttributes.None, 8, written, link),
+                new("e\u0301", null, null, CellAttributes.Underline, 9, written, null, red, UnderlineStyle.Curly),
+                new(" ", null, null, CellAttributes.SoftWrap, 9, written) { IsWideWrapPadding = true }
+            ]
+        ];
+        var buffer = CreateBuffer(rows.Length);
+
+        foreach (var row in rows)
+            buffer.Push(row, row.Length, written);
+
+        for (var row = 0; row < rows.Length; row++)
+            AssertReadsBack(buffer, row, rows[row]);
+        Assert.AreEqual(TimeSpan.FromHours(1), buffer.GetLines(rows.Length)[2].Cells[0].WrittenAt.Offset);
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(126)] // With the two at the end, the most that one byte per cell can tell apart.
+    [DataRow(127)]
+    [DataRow(400)]
+    public void StoredRow_GraphemesThatAreNotAscii_ReadBackUnchanged(int different)
+    {
+        var row = Enumerable.Range(0, 800)
+            .Select(column => new TerminalCell(
+                column % 2 == 0 ? "x" : ((char)(0x4e00 + column / 2 % different)).ToString(), null, null))
+            .Append(new TerminalCell("", null, null))
+            .Append(new TerminalCell("e\u0301", null, null))
+            .Append(TerminalCell.Empty)
+            .ToArray();
+        var buffer = CreateBuffer();
+
+        buffer.Push(row, row.Length, default);
+        buffer.Push([default, new("\u007f", null, null), new("\u0080", null, null)], 3, default);
+
+        AssertReadsBack(buffer, 0, row);
+        AssertReadsBack(buffer, 1, [default, new("\u007f", null, null), new("\u0080", null, null)]);
+    }
+
+    [TestMethod]
+    public void StoredRow_CellsThatWereNeverWritten_ReadBackUnchanged()
+    {
+        var written = new DateTimeOffset(2026, 1, 15, 10, 30, 0, TimeSpan.Zero);
+        TerminalCell[] cells =
+        [
+            TerminalCell.Empty,
+            new("a", null, null, CellAttributes.None, 5, written),
+            TerminalCell.Empty,
+            new("b", null, null, CellAttributes.None, 0, written),
+            new("c", null, null, CellAttributes.None, 1, written),
+            new("d", null, null, CellAttributes.None, 9),
+            TerminalCell.Empty
+        ];
+        TerminalCell[] blanks =
+        [
+            TerminalCell.Empty,
+            new(" ", null, Theming.Hex1bColor.Black),
+            new(" ", null, null, CellAttributes.None, 4, written)
+        ];
+
+        foreach (var blank in blanks)
+        {
+            var buffer = CreateBuffer();
+            buffer.PushWithIdentity(cells, 2, blank, cells.Length + 2, written, LineRendition.SingleWidth);
+            buffer.PushWithIdentity([], 2, blank, 2, written, LineRendition.SingleWidth);
+
+            AssertReadsBack(buffer, 0, [.. cells, blank, blank]);
+            AssertReadsBack(buffer, 1, [blank, blank]);
+        }
+    }
+
+    [TestMethod]
+    public void StoredRow_LastCellAtTheEarliestTime_KeepsItsOffset()
+    {
+        // Equal to the default time, but not the same.
+        var written = new DateTimeOffset(DateTime.MinValue.AddHours(1), TimeSpan.FromHours(1));
+        var buffer = CreateBuffer();
+
+        buffer.Push([new(" ", null, null, WrittenAt: written)], 1, default);
+
+        Assert.AreEqual(TimeSpan.FromHours(1), buffer.GetLines(1)[0].Cells[0].WrittenAt.Offset);
+    }
+
+    [TestMethod]
+    public void StoredRows_WithManyLooks_ReadBackUnchanged()
+    {
+        // More looks than the buffer remembers. Every row is stored twice, and some looks differ only in the underline.
+        var rows = Enumerable.Range(0, 1000).Select(row => Enumerable.Range(0, 8)
+            .Select(column => new TerminalCell(
+                "x",
+                Theming.Hex1bColor.FromRgb((byte)row, (byte)(row >> 8), (byte)(column / 3)),
+                row % 5 == 0 ? null : Theming.Hex1bColor.FromIndexed((byte)row, 1, 2, 3),
+                row % 2 == 0 ? CellAttributes.None : CellAttributes.Bold,
+                UnderlineColor: column % 2 == 0 ? null : Theming.Hex1bColor.Red,
+                UnderlineStyle: column % 4 == 0 ? UnderlineStyle.Curly : UnderlineStyle.None))
+            .ToArray()).ToArray();
+        var buffer = CreateBuffer(2 * rows.Length);
+
+        foreach (var row in rows)
+        {
+            buffer.Push(row, row.Length, default);
+            buffer.Push(row, row.Length, default);
+        }
+
+        for (var row = 0; row < rows.Length; row++)
+        {
+            AssertReadsBack(buffer, 2 * row, rows[row]);
+            AssertReadsBack(buffer, 2 * row + 1, rows[row]);
+        }
+    }
+
+    [TestMethod]
+    public void StoredRows_WithTheSameHyperlink_EachHoldAndReleaseIt()
+    {
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => { });
+        TerminalCell[] row =
+        [
+            new("a", null, null, TrackedHyperlink: link),
+            new("b", null, null),
+            new("c", null, null, TrackedHyperlink: link)
+        ];
+        var buffer = CreateBuffer(2);
+
+        // Each row holds the link once for every run of cells that shows it.
+        for (var count = 0; count < 5; count++)
+            buffer.Push(row, row.Length, default);
+        Assert.AreEqual(1 + 2 * 2, link.RefCount);
+        AssertReadsBack(buffer, 0, row);
+        AssertReadsBack(buffer, 1, row);
+
+        buffer.ReplaceRows([new Reflow.ReflowScrollbackRow(row, row.Length)], default);
+        Assert.AreEqual(1 + 2, link.RefCount);
+
+        buffer.Clear();
+        Assert.AreEqual(1, link.RefCount);
+    }
+
+    private static void AssertReadsBack(ScrollbackBuffer buffer, int index, TerminalCell[] expected)
+    {
+        var packed = buffer.GetEntryAt(index).Packed;
+        TestSeq.AreEqual(expected, packed.Unpack().Cells);
+        TestSeq.AreEqual(expected, Enumerable.Range(0, packed.Width).Select(packed.CellAt));
+    }
+
+    [TestMethod]
+    public void StoredRow_HoldsItsHyperlinkUntilItLeaves()
+    {
+        var removed = false;
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => removed = true);
+        var buffer = CreateBuffer(1);
+        buffer.Push([new("a", null, null, TrackedHyperlink: link), new("b", null, null, TrackedHyperlink: link)], 2, default);
+
+        link.Release();
+        Assert.IsFalse(removed);
+        buffer.Push(MakeRow("next"), 10, default);
+
+        Assert.IsTrue(removed);
+    }
+
+    [TestMethod]
+    public void Clear_NewestRowHasAHyperlink_DoesNotKeepTheLinkData()
+    {
+        var buffer = CreateBuffer();
+        var data = PushRowWithHyperlink(buffer);
+
+        buffer.Clear();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.IsFalse(data.IsAlive);
+        GC.KeepAlive(buffer);
+    }
+
+    // Not inlined, so that no local of the test can keep the link reachable.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference PushRowWithHyperlink(ScrollbackBuffer buffer)
+    {
+        var link = new TrackedObject<HyperlinkData>(new HyperlinkData("https://example.test", "", []), _ => { });
+        buffer.Push([new("a", null, null, TrackedHyperlink: link)], 1, default);
+        return new WeakReference(link.Data);
     }
 
     [TestMethod]

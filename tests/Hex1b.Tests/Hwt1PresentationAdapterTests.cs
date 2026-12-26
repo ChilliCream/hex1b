@@ -86,8 +86,8 @@ public class Hwt1PresentationAdapterTests
     [DataRow(1, 0)]
     [DataRow(-1, 1)]
     [DataRow(1, -1)]
-    [DataRow(301, 1)]
-    [DataRow(1, 101)]
+    [DataRow(1025, 1)]
+    [DataRow(1, 257)]
     public void Constructor_InvalidDimensions_Rejects(int columns, int rows)
     {
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Hwt1PresentationAdapter(columns, rows));
@@ -567,8 +567,8 @@ public class Hwt1PresentationAdapterTests
     [TestMethod]
     [DataRow("""{"type":"pause","paused":true}""")]
     [DataRow("""{"type":"rate","rate":60,"batch":100}""")]
-    [DataRow("""{"type":"resize","columns":301,"rows":10}""")]
-    [DataRow("""{"type":"resize","columns":20,"rows":101}""")]
+    [DataRow("""{"type":"resize","columns":1025,"rows":10}""")]
+    [DataRow("""{"type":"resize","columns":20,"rows":257}""")]
     [DataRow("""{"type":"resize","columns":0,"rows":10}""")]
     [DataRow("""{"type":"resize","columns":20,"rows":0}""")]
     [DataRow("""{"type":"resize","columns":-1,"rows":10}""")]
@@ -577,7 +577,7 @@ public class Hwt1PresentationAdapterTests
     [DataRow("""{"type":"requestPrimary","columns":20,"rows":0}""")]
     [DataRow("""{"type":"requestPrimary","columns":-1,"rows":10}""")]
     [DataRow("""{"type":"requestPrimary","columns":20,"rows":-1}""")]
-    [DataRow("""{"type":"requestPrimary","columns":20,"rows":101}""")]
+    [DataRow("""{"type":"requestPrimary","columns":20,"rows":257}""")]
     [DataRow("""{"type":"ack","revision":1}""")]
     public async Task HandleMessageAsync_InvalidCommand_RejectsWithoutChangingDimensions(string json)
     {
@@ -597,7 +597,7 @@ public class Hwt1PresentationAdapterTests
         await using var terminal = CreateTerminal(presentation, new RecordingWorkload());
 
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            presentation.HandleMessageAsync(new byte[64 * 1024 + 1]));
+            presentation.HandleMessageAsync(new byte[8 * 1024 * 1024 + 1]));
     }
 
     [TestMethod]
@@ -615,6 +615,40 @@ public class Hwt1PresentationAdapterTests
         await presentation.HandleMessageAsync(Encoding.UTF8.GetBytes(json));
 
         TestSeq.AreEqual(Encoding.UTF8.GetBytes(expected), TestSeq.Single(workload.Input));
+    }
+
+    [TestMethod]
+    [DataRow("""{"type":"input","text":"a"}""")]
+    [DataRow("""{"type":"paste","text":"a"}""")]
+    [DataRow("""{"type":"key","key":"a"}""")]
+    public async Task HandleMessageAsync_InputInLiveView_LeavesTheNextFrameToTheEcho(string json)
+    {
+        await using var presentation = new Hwt1PresentationAdapter(20, 10);
+        await using var terminal = CreateTerminal(presentation, new RecordingWorkload());
+        await presentation.ReadFrameAsync();
+        await presentation.HandleMessageAsync("""{"type":"ack","revision":1}"""u8.ToArray());
+
+        await presentation.HandleMessageAsync(Encoding.UTF8.GetBytes(json));
+        var next = presentation.ReadFrameAsync().AsTask();
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("a"));
+        presentation.InvalidatePresentation();
+
+        var bytes = await next.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual("a", ReadFirstCellText(bytes));
+    }
+
+    [TestMethod]
+    public async Task HandleMessageAsync_LargePaste_WritesItAsOnePaste()
+    {
+        var workload = new RecordingWorkload();
+        await using var presentation = new Hwt1PresentationAdapter(20, 10);
+        await using var terminal = CreateTerminal(presentation, workload);
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?2004h"));
+        var text = new string('a', 1024 * 1024);
+
+        await presentation.HandleMessageAsync(Encoding.UTF8.GetBytes($$"""{"type":"paste","text":"{{text}}"}"""));
+
+        TestSeq.AreEqual(Encoding.UTF8.GetBytes("\x1b[200~" + text + "\x1b[201~"), TestSeq.Single(workload.Input));
     }
 
     [TestMethod]

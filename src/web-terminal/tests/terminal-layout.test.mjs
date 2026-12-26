@@ -27,19 +27,19 @@ test("Beside gutter and padding reduce requested auto columns without becoming t
   const besideSpace = contentSpace(size, padding, beside);
   assert.deepEqual(overlaySpace, { width: 800, height: 480 });
   assert.deepEqual(besideSpace, { width: 788, height: 480 });
-  assert.deepEqual(requestedGrid(overlaySpace, geometry, sizing), { columns: 80, rows: 24 });
-  assert.deepEqual(requestedGrid(besideSpace, geometry, sizing), { columns: 78, rows: 24 });
-  assert.deepEqual(requestedGrid(besideSpace, geometry, normalizeSizing({ mode: "fixed", columns: 80, rows: 24 })),
+  assert.deepEqual(requestedGrid(overlaySpace, geometry, sizing, 1), { columns: 80, rows: 24 });
+  assert.deepEqual(requestedGrid(besideSpace, geometry, sizing, 1), { columns: 78, rows: 24 });
+  assert.deepEqual(requestedGrid(besideSpace, geometry, normalizeSizing({ mode: "fixed", columns: 80, rows: 24 }), 1),
     { columns: 80, rows: 24 });
 });
 
 test("Overlay covers only the content edge; beside fits full grid then places its gutter", () => {
-  const overlay = terminalLayout(size, geometry, true, sizing, normalizePadding(20), normalizeScrollbar());
+  const overlay = terminalLayout(size, geometry, true, sizing, normalizePadding(20), normalizeScrollbar(), 1);
   assert.deepEqual(overlay.content, { left: 20, top: 20, width: 800, height: 480 });
   assert.deepEqual(overlay.scrollbar, { left: 808, top: 20, width: 12, height: 480 });
   assert.equal(overlay.cellWidth, 10);
   const beside = terminalLayout(size, geometry, false, sizing, normalizePadding(20),
-    normalizeScrollbar({ placement: "beside" }));
+    normalizeScrollbar({ placement: "beside" }), 1);
   assert.equal(beside.content.width, 788);
   assert.equal(beside.scrollbar.left, beside.content.left + beside.content.width);
   assert.equal(beside.scrollbar.left + beside.scrollbar.width, 820);
@@ -51,7 +51,7 @@ test("Overlay covers only the content edge; beside fits full grid then places it
 test("Empty and tiny containers never generate negative content or off-box padding origins", () => {
   for (const box of [{ width: 0, height: 0 }, { width: 1, height: 1 }, { width: 20, height: 15 }]) {
     for (const scrollbar of [false, normalizeScrollbar(), normalizeScrollbar({ placement: "beside" })]) {
-      const layout = terminalLayout(box, geometry, true, sizing, normalizePadding(30), scrollbar);
+      const layout = terminalLayout(box, geometry, true, sizing, normalizePadding(30), scrollbar, 1);
       assert.equal(layout.content.width, 0);
       assert.equal(layout.content.height, 0);
       assert.ok(layout.content.left <= box.width);
@@ -62,8 +62,23 @@ test("Empty and tiny containers never generate negative content or off-box paddi
 });
 
 test("Disabling scrollbar preserves padding and exposes no scrollbar rectangle", () => {
-  const layout = terminalLayout(size, geometry, true, sizing, normalizePadding({ left: 30, right: 10 }), false);
+  const layout = terminalLayout(size, geometry, true, sizing, normalizePadding({ left: 30, right: 10 }), false, 1);
   assert.equal(layout.scrollbar, null);
   assert.equal(layout.content.left, 30);
   assert.equal(layout.content.width, 800);
+});
+
+test("Cells cover whole device pixels at every font size and pixel ratio", () => {
+  for (const pixelRatio of [1, 1.25, 1.5, 2]) {
+    for (let fontSize = 8; fontSize <= 48; fontSize++) {
+      const next = normalizeSizing({ mode: "auto", fontSize });
+      const grid = requestedGrid(size, geometry, next, pixelRatio);
+      const layout = terminalLayout(size, { ...geometry, ...grid }, true, next, normalizePadding(), false, pixelRatio);
+      for (const length of [layout.cellWidth, layout.cellHeight, layout.content.left, layout.content.top]) {
+        const pixels = length * pixelRatio;
+        assert.ok(Math.abs(pixels - Math.round(pixels)) < 1e-6, `${fontSize}px at ${pixelRatio}: ${pixels}`);
+      }
+      assert.ok(layout.content.width <= size.width && layout.content.height <= size.height);
+    }
+  }
 });

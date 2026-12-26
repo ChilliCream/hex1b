@@ -18,7 +18,7 @@ switch (benchmarkType)
         BenchmarkSwitcher.FromTypes([typeof(SixelHardeningBenchmarks)]).Run(bdnArgs);
         break;
     case "text":
-        BenchmarkSwitcher.FromTypes([typeof(TerminalTextBenchmarks)]).Run(bdnArgs);
+        BenchmarkSwitcher.FromTypes([typeof(TerminalTextBenchmarks), typeof(TerminalLongLineBenchmarks)]).Run(bdnArgs);
         break;
     case "clipping":
         BenchmarkSwitcher.FromTypes([typeof(ClippingBenchmarks)]).Run(bdnArgs);
@@ -26,7 +26,8 @@ switch (benchmarkType)
     case "all":
     default:
         BenchmarkSwitcher.FromTypes(
-            [typeof(SurfaceBenchmarks), typeof(RenderingModeBenchmarks), typeof(SixelHardeningBenchmarks), typeof(TerminalTextBenchmarks), typeof(ClippingBenchmarks)])
+            [typeof(SurfaceBenchmarks), typeof(RenderingModeBenchmarks), typeof(SixelHardeningBenchmarks),
+                typeof(TerminalTextBenchmarks), typeof(TerminalLongLineBenchmarks), typeof(ClippingBenchmarks)])
             .Run(bdnArgs);
         break;
 }

@@ -11,6 +11,8 @@ import type { RenderPalette } from "./terminal-palette.js";
 
 type Vector4 = RenderColor;
 type TextureResource = RenderTexture;
+/** Glyph raster pixels per logical pixel. */
+interface RasterScale { x: number; y: number }
 interface Shelf { x: number; y: number; rowHeight: number }
 interface GlyphPlacement { key: string; cell: TerminalCell; x: number; y: number; width: number; height: number }
 interface Glyph { colored: boolean; u0: number; v0: number; u1: number; v1: number }
@@ -45,13 +47,13 @@ function isKgpPlaceholder(cell: TerminalCell): boolean {
 }
 
 /** Shelf packer. Plans are computed before mutating the atlas used by a submitted frame. */
-function packGlyphs(glyphs: ReadonlyMap<string, TerminalCell>, size: number, scale: number,
+function packGlyphs(glyphs: ReadonlyMap<string, TerminalCell>, size: number, raster: RasterScale,
   initial: Shelf = { x: 0, y: 0, rowHeight: 0 }): { placements: GlyphPlacement[]; shelf: Shelf } | null {
   let { x, y, rowHeight } = initial;
   const placements = [];
   for (const [key, cell] of glyphs) {
-    const width = Math.ceil(cell.width * CELL_WIDTH * scale) + 4;
-    const height = Math.ceil(CELL_HEIGHT * scale) + 4;
+    const width = Math.ceil(cell.width * CELL_WIDTH * raster.x) + 4;
+    const height = Math.ceil(CELL_HEIGHT * raster.y) + 4;
     if (width > size || height > size) return null;
     if (x + width > size) { x = 0; y += rowHeight; rowHeight = 0; }
     if (y + height > size) return null;
@@ -65,7 +67,9 @@ function packGlyphs(glyphs: ReadonlyMap<string, TerminalCell>, size: number, sca
 /** Shared instanced-quad preparation; Canvas2D rasterizes reusable glyphs for either backend. */
 export class TerminalRenderer {
   canvas: OffscreenCanvas;
+  /** The upper limit of the backing and raster scale. */
   scale: number;
+  rasterScale: RasterScale;
   backingScale: number;
   backend: RenderBackend;
   fallbackReason?: string;
@@ -115,6 +119,7 @@ export class TerminalRenderer {
     if (!Number.isFinite(scale) || scale < 0.5 || scale > 3) throw new Error("Invalid backing scale");
     this.canvas = canvas;
     this.scale = scale;
+    this.rasterScale = { x: scale, y: scale };
     this.backingScale = scale;
     this.backend = backend;
     this.fontConfiguration = font;
@@ -153,16 +158,21 @@ export class TerminalRenderer {
     this.shelf = { x: 0, y: 0, rowHeight: 0 };
   }
 
-  resize(columns: number, rows: number, viewport?: TerminalSize): void {
+  /** Returns true when the glyphs were dropped because their size changed. Prepare them again before rendering. */
+  resize(columns: number, rows: number, viewport?: TerminalSize): boolean {
     const width = columns * CELL_WIDTH;
     const height = rows * CELL_HEIGHT;
     const limit = this.backend.maxCanvasDimension2D;
-    const requested = Math.min(this.scale, viewport ? viewport.width / width : Infinity, viewport ? viewport.height / height : Infinity);
-    this.canvasLimited = width * requested > limit || height * requested > limit;
-    this.backingScale = Math.min(requested, limit / width, limit / height);
-    const backingWidth = Math.max(1, Math.min(limit, Math.ceil(width * this.backingScale)));
-    const backingHeight = Math.max(1, Math.min(limit, Math.ceil(height * this.backingScale)));
-    if (this.columns === columns && this.rows === rows && this.canvas.width === backingWidth && this.canvas.height === backingHeight) return;
+    const requestedX = Math.min(this.scale, viewport ? viewport.width / width : Infinity);
+    const requestedY = Math.min(this.scale, viewport ? viewport.height / height : Infinity);
+    this.canvasLimited = width * requestedX > limit || height * requestedY > limit;
+    const scaleX = Math.min(requestedX, limit / width);
+    const scaleY = Math.min(requestedY, limit / height);
+    this.backingScale = Math.min(scaleX, scaleY);
+    const pixels = (length: number) => Math.max(1, Math.min(limit, Math.round(length)));
+    const backingWidth = pixels(width * scaleX);
+    const backingHeight = pixels(height * scaleY);
+    if (this.columns === columns && this.rows === rows && this.canvas.width === backingWidth && this.canvas.height === backingHeight) return false;
     this.columns = columns;
     this.rows = rows;
     this.width = width;
@@ -170,6 +180,19 @@ export class TerminalRenderer {
     this.canvas.width = backingWidth;
     this.canvas.height = backingHeight;
     this.backend.resize(width, height);
+    return this.followCellSize(backingWidth / columns, backingHeight / rows);
+  }
+
+  /** Cells of whole pixels show glyphs unscaled. Other sizes keep the last raster and interpolate it. */
+  private followCellSize(cellWidth: number, cellHeight: number): boolean {
+    if (!Number.isInteger(cellWidth) || !Number.isInteger(cellHeight)) return false;
+    const x = cellWidth / CELL_WIDTH;
+    const y = cellHeight / CELL_HEIGHT;
+    if (this.rasterScale.x === x && this.rasterScale.y === y) return false;
+    this.rasterScale = { x, y };
+    this.fontMetrics.clear();
+    this.resetAtlas(this.atlas.width);
+    return true;
   }
 
   /** Call only between submissions. Missing/over-budget resources terminate the session. */
@@ -239,11 +262,11 @@ export class TerminalRenderer {
     if (!missing.size) return;
     const metadataFits = this.glyphs.size + missing.size <= MAX_GLYPHS &&
       this.glyphKeyUnits + keyUnits(missing) <= MAX_GLYPH_KEY_UNITS;
-    let plan = metadataFits ? packGlyphs(missing, this.atlas.width, this.scale, this.shelf) : null;
+    let plan = metadataFits ? packGlyphs(missing, this.atlas.width, this.rasterScale, this.shelf) : null;
     if (!plan) {
       let size = this.atlas.width;
       const maxSize = Math.min(4096, this.backend.maxTextureDimension2D);
-      while (!(plan = packGlyphs(visible, size, this.scale)) && size < maxSize) {
+      while (!(plan = packGlyphs(visible, size, this.rasterScale)) && size < maxSize) {
         size = Math.min(size * 2, maxSize);
       }
       if (!plan) throw new Error("Visible glyphs exceed the bounded 4096² mask atlas; reduce the grid or backing scale");
@@ -255,12 +278,12 @@ export class TerminalRenderer {
   }
 
   uploadGlyph({ key, cell, x, y, width, height }: GlyphPlacement): void {
-    const scale = this.scale;
+    const scale = this.rasterScale;
     const raster = this.raster;
     const style = cell.attributes & 5;
     let metrics = this.fontMetrics.get(style);
     if (!metrics) {
-      metrics = measureFont(raster, this.font.cssFamily, style, scale, CELL_WIDTH, CELL_HEIGHT);
+      metrics = measureFont(raster, this.font.cssFamily, style, scale.y, CELL_WIDTH * scale.x / scale.y, CELL_HEIGHT);
       this.fontMetrics.set(style, metrics);
     }
     this.rasterCanvas.width = width;
@@ -287,8 +310,8 @@ export class TerminalRenderer {
       colored,
       u0: (x + 2) / this.atlas.width,
       v0: (y + 2) / this.atlas.height,
-      u1: (x + 2 + cell.width * CELL_WIDTH * scale) / this.atlas.width,
-      v1: (y + 2 + CELL_HEIGHT * scale) / this.atlas.height,
+      u1: (x + 2 + cell.width * CELL_WIDTH * scale.x) / this.atlas.width,
+      v1: (y + 2 + CELL_HEIGHT * scale.y) / this.atlas.height,
     });
     this.glyphKeyUnits += key.length;
   }
@@ -326,8 +349,17 @@ export class TerminalRenderer {
     this.quadCount++;
   }
 
+  /** Fills whole device pixels, at least one, so that thin lines never fall between two of them. */
   solid(x: number, y: number, width: number, height: number, color: Vector4, clip?: Vector4): void {
-    this.quad(this.atlas, x, y, width, height, color, 0, undefined, clip);
+    if (width <= 0 || height <= 0) return;
+    const scaleX = this.canvas.width / this.width;
+    const scaleY = this.canvas.height / this.height;
+    const left = Math.round(x * scaleX);
+    const top = Math.round(y * scaleY);
+    const right = Math.max(left + 1, Math.round((x + width) * scaleX));
+    const bottom = Math.max(top + 1, Math.round((y + height) * scaleY));
+    this.quad(this.atlas, left / scaleX, top / scaleY, (right - left) / scaleX, (bottom - top) / scaleY,
+      color, 0, undefined, clip);
   }
 
   placement(placement: ImagePlacement): void {
@@ -476,7 +508,7 @@ export class TerminalRenderer {
       renderer: this.backend.kind,
       rendererFallbackReason: this.fallbackReason,
       fontFamily: this.font.family,
-      rasterScale: this.scale,
+      rasterScale: this.rasterScale.y,
       backingScale: this.backingScale,
       backingWidth: this.canvas.width,
       backingHeight: this.canvas.height,

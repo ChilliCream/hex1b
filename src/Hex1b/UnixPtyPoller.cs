@@ -3,13 +3,15 @@ using System.Runtime.InteropServices;
 namespace Hex1b;
 
 /// <summary>
-/// Multiplexes idle Unix PTY reads and process exit checks on a single dedicated background
+/// Multiplexes Unix PTY reads, write readiness and process exit checks on a dedicated background
 /// thread using <c>poll()</c> and a self-pipe wakeup, so callers do not hold ThreadPool
-/// worker threads while waiting on open pseudo-terminals.
+/// worker threads while waiting on open pseudo-terminals. It reads ahead into the bounded
+/// buffer of each handle, so output keeps flowing while a terminal applies the previous batch.
 /// </summary>
 internal sealed partial class UnixPtyPoller
 {
     private const short POLLIN = 0x0001;
+    private const short POLLOUT = 0x0004;
     private const short POLLERR = 0x0008;
     private const short POLLHUP = 0x0010;
     private const short POLLNVAL = 0x0020;
@@ -17,7 +19,8 @@ internal sealed partial class UnixPtyPoller
     private static readonly Lazy<UnixPtyPoller> s_shared = new(() => new UnixPtyPoller());
 
     private readonly object _gate = new();
-    private readonly List<PendingRead> _reads = [];
+    private readonly List<UnixPtyHandle> _readers = [];
+    private readonly Dictionary<UnixPtyHandle, TaskCompletionSource<bool>> _writers = [];
     private readonly HashSet<UnixPtyHandle> _exitWatchers = [];
     private readonly List<int> _orphanPids = [];
     private readonly int _wakeReadFd;
@@ -43,37 +46,49 @@ internal sealed partial class UnixPtyPoller
         _thread.Start();
     }
 
-    public ValueTask<ReadOnlyMemory<byte>> EnqueueReadAsync(UnixPtyHandle owner, int fd, CancellationToken ct)
+    public void RegisterReader(UnixPtyHandle owner)
     {
-        if (ct.IsCancellationRequested || fd < 0)
-            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-
-        var pending = new PendingRead(owner, fd);
-        bool added = false;
-
         lock (_gate)
         {
-            if (!owner.IsDisposedForPoller && owner.MasterFileDescriptor == fd)
-            {
-                _reads.Add(pending);
-                added = true;
-            }
-        }
-
-        if (!added)
-            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-
-        if (ct.CanBeCanceled)
-        {
-            pending.Registration = ct.Register(static state =>
-            {
-                var (poller, entry) = ((UnixPtyPoller, PendingRead))state!;
-                poller.CancelRead(entry);
-            }, (this, pending));
+            if (owner.IsDisposedForPoller)
+                return;
+            _readers.Add(owner);
         }
 
         Wake();
-        return new ValueTask<ReadOnlyMemory<byte>>(pending.Tcs.Task);
+    }
+
+    public async ValueTask<bool> WaitForWriteAsync(UnixPtyHandle owner, CancellationToken ct)
+    {
+        if (!owner.TryUsePoller())
+            return false;
+
+        var writable = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            if (owner.IsDisposedForPoller)
+                return false;
+            _writers.Add(owner, writable);
+        }
+
+        Wake();
+        try
+        {
+            // Cancel the async TCS itself so disposal cannot run a writer continuation inline.
+            using var registration = ct.UnsafeRegister(static (state, token) =>
+                ((TaskCompletionSource<bool>)state!).TrySetCanceled(token), writable);
+            return await writable.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            bool removed;
+            lock (_gate)
+            {
+                removed = _writers.Remove(owner);
+            }
+            if (removed)
+                Wake();
+        }
     }
 
     public void RegisterExitWatcher(UnixPtyHandle owner)
@@ -109,37 +124,20 @@ internal sealed partial class UnixPtyPoller
 
     public void UnregisterHandle(UnixPtyHandle owner)
     {
-        List<PendingRead>? canceled = null;
         var waitForCycle = false;
         long targetCycle = 0;
 
         lock (_gate)
         {
-            for (var i = _reads.Count - 1; i >= 0; i--)
-            {
-                if (ReferenceEquals(_reads[i].Owner, owner))
-                {
-                    canceled ??= [];
-                    canceled.Add(_reads[i]);
-                    _reads.RemoveAt(i);
-                }
-            }
-
+            _readers.Remove(owner);
+            if (_writers.Remove(owner, out var writable))
+                writable.TrySetResult(false);
             _exitWatchers.Remove(owner);
 
             if (Environment.CurrentManagedThreadId != _thread.ManagedThreadId && _thread.IsAlive)
             {
                 targetCycle = _cycle + 1;
                 waitForCycle = true;
-            }
-        }
-
-        if (canceled is not null)
-        {
-            foreach (var entry in canceled)
-            {
-                entry.Registration.Dispose();
-                entry.Tcs.TrySetResult(ReadOnlyMemory<byte>.Empty);
             }
         }
 
@@ -176,46 +174,52 @@ internal sealed partial class UnixPtyPoller
         }
     }
 
-    private void CancelRead(PendingRead entry)
-    {
-        bool removed;
-        lock (_gate)
-        {
-            removed = _reads.Remove(entry);
-        }
-
-        if (removed)
-        {
-            entry.Registration.Dispose();
-            entry.Tcs.TrySetResult(ReadOnlyMemory<byte>.Empty);
-            Wake();
-        }
-    }
-
     private void RunLoop()
     {
         var pollFds = new PollFd[16];
-        var readSnapshot = new PendingRead[15];
+        var readSnapshot = new UnixPtyHandle[15];
+        var writeSnapshot = new KeyValuePair<UnixPtyHandle, TaskCompletionSource<bool>>[16];
         var exitSnapshot = new UnixPtyHandle[16];
         var orphanSnapshot = new int[16];
-        var readBuffer = new byte[4096];
         var lastChildLivenessCheckTick = Environment.TickCount64;
 
         while (true)
         {
             int readCount;
+            int writeCount;
             int exitCount;
             int orphanCount;
+            var drainingAfterExit = false;
 
             lock (_gate)
             {
                 _cycle++;
                 Monitor.PulseAll(_gate);
 
-                readCount = _reads.Count;
-                if (readSnapshot.Length < readCount)
-                    readSnapshot = new PendingRead[Math.Max(readCount, readSnapshot.Length * 2)];
-                _reads.CopyTo(readSnapshot, 0);
+                if (readSnapshot.Length < _readers.Count)
+                    readSnapshot = new UnixPtyHandle[Math.Max(_readers.Count, readSnapshot.Length * 2)];
+                if (writeSnapshot.Length < _writers.Count)
+                    writeSnapshot = new KeyValuePair<UnixPtyHandle, TaskCompletionSource<bool>>[Math.Max(_writers.Count, writeSnapshot.Length * 2)];
+                var fdCount = _readers.Count + _writers.Count + 1;
+                if (pollFds.Length < fdCount)
+                    pollFds = new PollFd[Math.Max(fdCount, pollFds.Length * 2)];
+                readCount = 0;
+                foreach (var reader in _readers)
+                {
+                    // A full buffer supplies fd -1: poll ignores it, but we can still reap the child.
+                    var fd = reader.PollFileDescriptor;
+                    readSnapshot[readCount++] = reader;
+                    pollFds[readCount] = new PollFd { fd = fd, events = POLLIN };
+                    drainingAfterExit |= fd >= 0 && reader.IsDrainingAfterExit;
+                }
+
+                // Write readiness is independent of the read buffer and must work without a reader.
+                writeCount = 0;
+                foreach (var writer in _writers)
+                {
+                    writeSnapshot[writeCount++] = writer;
+                    pollFds[readCount + writeCount] = new PollFd { fd = writer.Key.MasterFileDescriptor, events = POLLOUT };
+                }
 
                 exitCount = _exitWatchers.Count;
                 if (exitSnapshot.Length < exitCount)
@@ -228,12 +232,7 @@ internal sealed partial class UnixPtyPoller
                 _orphanPids.CopyTo(orphanSnapshot, 0);
             }
 
-            if (pollFds.Length < readCount + 1)
-                pollFds = new PollFd[Math.Max(readCount + 1, pollFds.Length * 2)];
-
             pollFds[0] = new PollFd { fd = _wakeReadFd, events = POLLIN };
-            for (var i = 0; i < readCount; i++)
-                pollFds[i + 1] = new PollFd { fd = readSnapshot[i].Fd, events = POLLIN };
 
             var timeoutMs = (readCount, exitCount, orphanCount) switch
             {
@@ -243,7 +242,21 @@ internal sealed partial class UnixPtyPoller
                 _ => 100
             };
 
-            var pollResult = Poll(ref pollFds[0], (nuint)(readCount + 1), timeoutMs);
+            var nowTick = Environment.TickCount64;
+            if (readCount > 0 && nowTick - lastChildLivenessCheckTick >= 100)
+            {
+                lastChildLivenessCheckTick = nowTick;
+                // Check exit before polling so the readiness snapshot includes the child's last writes.
+                for (var i = 0; i < readCount; i++)
+                {
+                    var reader = readSnapshot[i];
+                    reader.PollChildExitForRead();
+                    drainingAfterExit |= pollFds[i + 1].fd >= 0 && reader.IsDrainingAfterExit;
+                }
+            }
+
+            // Drain queued bytes without waiting for descendants to produce more.
+            var pollResult = Poll(ref pollFds[0], (nuint)(readCount + writeCount + 1), drainingAfterExit ? 0 : timeoutMs);
             if (pollResult < 0)
             {
                 var errno = Marshal.GetLastPInvokeError();
@@ -257,43 +270,47 @@ internal sealed partial class UnixPtyPoller
             if ((pollFds[0].revents & POLLIN) != 0)
                 DrainWakeupPipe();
 
-            var nowTick = Environment.TickCount64;
-            var checkChildLiveness = readCount > 0 && nowTick - lastChildLivenessCheckTick >= 100;
-            if (checkChildLiveness)
-                lastChildLivenessCheckTick = nowTick;
-
             for (var i = 0; i < readCount; i++)
             {
-                var entry = readSnapshot[i];
+                var owner = readSnapshot[i];
                 readSnapshot[i] = null!;
+                var fd = pollFds[i + 1].fd;
                 var revents = pollFds[i + 1].revents;
 
-                if ((revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+                if ((revents & POLLNVAL) != 0)
                 {
-                    if (TryRemoveRead(entry))
-                    {
-                        entry.Registration.Dispose();
-                        var data = entry.Owner.ReadReadyFd(entry.Fd, readBuffer);
-                        entry.Tcs.TrySetResult(data);
+                    owner.EndOutput();
+                    RemoveReader(owner);
+                    continue;
+                }
 
-                        if ((data.IsEmpty || (revents & POLLHUP) != 0) && entry.Owner.TryPollExitNonBlocking())
-                            RemoveExitWatcher(entry.Owner);
-                    }
-                }
-                else if ((revents & POLLNVAL) != 0)
+                // After exit, probe even without POLLIN: a descendant can hold an empty slave open.
+                if (fd >= 0 && ((revents & (POLLIN | POLLHUP | POLLERR)) != 0 || owner.IsDrainingAfterExit))
                 {
-                    if (TryRemoveRead(entry))
-                    {
-                        entry.Registration.Dispose();
-                        entry.Tcs.TrySetResult(ReadOnlyMemory<byte>.Empty);
-                    }
+                    var open = owner.ReadReadyFd(fd);
+                    if (!open)
+                        RemoveReader(owner);
+
+                    if ((!open || (revents & POLLHUP) != 0) && owner.TryPollExitNonBlocking())
+                        RemoveExitWatcher(owner);
                 }
-                else if (checkChildLiveness && !entry.Owner.IsChildAliveForRead())
+            }
+
+            for (var i = 0; i < writeCount; i++)
+            {
+                var (owner, writable) = writeSnapshot[i];
+                writeSnapshot[i] = default;
+                var revents = pollFds[readCount + i + 1].revents;
+                if ((revents & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)) == 0)
+                    continue;
+
+                lock (_gate)
                 {
-                    if (TryRemoveRead(entry))
+                    // A canceled waiter may have been replaced since we took the snapshot.
+                    if (_writers.TryGetValue(owner, out var current) && current == writable)
                     {
-                        entry.Registration.Dispose();
-                        entry.Tcs.TrySetResult(ReadOnlyMemory<byte>.Empty);
+                        _writers.Remove(owner);
+                        writable.TrySetResult((revents & (POLLHUP | POLLERR | POLLNVAL)) == 0);
                     }
                 }
             }
@@ -321,11 +338,11 @@ internal sealed partial class UnixPtyPoller
         }
     }
 
-    private bool TryRemoveRead(PendingRead entry)
+    private void RemoveReader(UnixPtyHandle owner)
     {
         lock (_gate)
         {
-            return _reads.Remove(entry);
+            _readers.Remove(owner);
         }
     }
 
@@ -356,15 +373,6 @@ internal sealed partial class UnixPtyPoller
                 }
             }
         }
-    }
-
-    private sealed class PendingRead(UnixPtyHandle owner, int fd)
-    {
-        public UnixPtyHandle Owner { get; } = owner;
-        public int Fd { get; } = fd;
-        public TaskCompletionSource<ReadOnlyMemory<byte>> Tcs { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public CancellationTokenRegistration Registration;
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -9,10 +9,10 @@ const range = { row: 0, startColumn: 0, endColumn: 1 };
 const rgba = hex => [...hex.slice(1).match(/../gu).map(c => Math.fround(parseInt(c, 16) / 255)), 1];
 
 function render({ cells = [cell], ranges = [range], status = "valid", palette = defaultDarkPalette,
-  placements = [], colored = false, blink = true, lineRenditions, cursor = { visible: false },
+  placements = [], colored = false, scale = 1, blink = true, lineRenditions, cursor = { visible: false },
   linkDecorations, columns = 4 } = {}) {
   let result;
-  const renderer = new TerminalRenderer({}, 1, {
+  const renderer = new TerminalRenderer({ width: columns * 10 * scale, height: 40 * scale }, 1, {
     submit(instances, count) {
       result = Array.from({ length: count }, (_, i) => ({
         rect: [...instances.slice(i * 16, i * 16 + 4)],
@@ -150,4 +150,14 @@ test("Selection does not reveal concealed/blinking text and preserves colored gl
   const quads = render({ colored: true });
   assert.equal(quads.at(-2).mode, 2);
   assert.deepEqual(quads.at(-2).color, [1, 1, 1, 1]);
+});
+
+test("Thin lines cover whole device pixels when cells are smaller than their logical size", () => {
+  const underlined = Array.from({ length: 8 }, (_, index) => ({ ...cell, index, text: " " }));
+  const lines = render({ cells: underlined, status: "none", scale: 0.8 }).filter(quad => quad.color[1] === 1);
+  assert.equal(lines.length, 8);
+  for (const { rect: [, top, , height] } of lines) {
+    assert.ok(Math.abs(top * 0.8 - Math.round(top * 0.8)) < 1e-4);
+    assert.ok(Math.abs(height * 0.8 - 1) < 1e-4);
+  }
 });

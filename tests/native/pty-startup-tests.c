@@ -209,8 +209,8 @@ static int begin(int shell, const char* path, const char* cwd, const char** env,
 {
     const char* argv[] = { "literal argv zero", "argument with spaces \xc3\xa9", NULL };
     int result = shell ?
-        hex1b_forkpty_shell_env_start(path, cwd, env, 93, 37, master, pid, startup, stage) :
-        hex1b_forkpty_exec_env_start(path, argv, 2, cwd, env, 93, 37, master, pid, startup, stage);
+        hex1b_forkpty_shell_env_start(path, cwd, env, 93, 37, master, pid, startup, stage, 930, 740) :
+        hex1b_forkpty_exec_env_start(path, argv, 2, cwd, env, 93, 37, master, pid, startup, stage, 930, 740);
     if (result == 0) track(*pid);
     return result;
 }
@@ -256,6 +256,7 @@ static void success_case(int shell, const char* cwd, const char* expected_cwd, i
     CHECK(begin(shell, target, cwd, env, &master, &pid, &startup, &stage) == 0);
     CHECK(master > 2 && startup > 2 && pid > 0);
     CHECK(fcntl(master, F_GETFD) & FD_CLOEXEC);
+    CHECK(fcntl(master, F_GETFL) & O_NONBLOCK);
     CHECK(fcntl(startup, F_GETFD) & FD_CLOEXEC);
     CHECK(complete(startup, &state, &stage) == 0 && state.ready == 1);
     close(startup);
@@ -266,6 +267,7 @@ static void success_case(int shell, const char* cwd, const char* expected_cwd, i
         CHECK(poll(&fd, 1, 5000) > 0);
         ssize_t count = read(master, output + used, sizeof(output) - used - 1);
         if (count == 0 || (count < 0 && errno == EIO)) break;
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         CHECK(count > 0);
         used += (size_t)count;
         CHECK(used < sizeof(output) - 1);
@@ -277,7 +279,7 @@ static void success_case(int shell, const char* cwd, const char* expected_cwd, i
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == exit_code);
     CHECK(strstr(output, expected_cwd) != NULL);
     CHECK(strstr(output, "token=isolated value \xc3\xa9") != NULL);
-    CHECK(strstr(output, "size=93x37") != NULL && strstr(output, "tty=1") != NULL);
+    CHECK(strstr(output, "size=93x37 pixels=930x740") != NULL && strstr(output, "tty=1") != NULL);
     CHECK(strstr(output, shell ? "argv0=-startup-target" : "argv0=literal argv zero") != NULL);
     if (!shell) CHECK(strstr(output, "arg=argument with spaces \xc3\xa9") != NULL);
 }
@@ -427,9 +429,9 @@ static void* launch_thread(void* argument)
     const char* argv[] = { "parallel target", NULL };
     launch->result = launch->shell ?
         hex1b_forkpty_shell_env_start(target, launch->cwd, environment, 80, 24,
-            &launch->master, &launch->pid, &launch->startup, &launch->stage) :
+            &launch->master, &launch->pid, &launch->startup, &launch->stage, 0, 0) :
         hex1b_forkpty_exec_env_start(target, argv, 1, launch->cwd, environment, 80, 24,
-            &launch->master, &launch->pid, &launch->startup, &launch->stage);
+            &launch->master, &launch->pid, &launch->startup, &launch->stage, 0, 0);
     return NULL;
 }
 static void concurrent_cases(void)

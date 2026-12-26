@@ -4,6 +4,6 @@ namespace Hex1b;
 
 internal readonly record struct ScrollbackPushResult(
     long RowId,
-    ScrollbackRow? EvictedRow,
+    PackedScrollbackRow? EvictedRow,
     long? EvictedRowId,
     long? SuccessorRowId);

@@ -207,6 +207,85 @@ public class AnsiTokenApplyTests
         Assert.AreEqual(0, cell.Foreground.Value.B);
     }
 
+    [TestMethod]
+    // Empty and invalid parts are skipped and do not reset.
+    [DataRow("1;;31", "1;31")]
+    [DataRow("1;", "1")]
+    [DataRow(";1", "1")]
+    [DataRow("1;!;31", "1;31")]
+    [DataRow("1;>4;31", "1;31")]
+    // Numbers accept leading zeros, signs and spaces, and never wrap around.
+    [DataRow("00000000000031", "31")]
+    [DataRow("+31", "31")]
+    [DataRow(" 31 ", "31")]
+    [DataRow("-1;31", "31")]
+    [DataRow("999999999;1", "1")]
+    [DataRow("2147483648;1", "1")]
+    [DataRow("4294967327;1", "1")]
+    // Extended colors take their parts only if all of them are there.
+    [DataRow("58;5;21;38;2;1;2;3;48;5;196;1", "1;48;5;196;38;2;1;2;3;58;5;21")]
+    [DataRow("38", "0")]
+    [DataRow("38;5", "5")]
+    [DataRow("38;5;", "0")]
+    [DataRow("38;5;!;1", "1")]
+    [DataRow("38;5;4:3;1", "1")]
+    [DataRow("38;05;1", "5;1")]
+    [DataRow("38;7;1", "7;1")]
+    [DataRow("38;2;1;3", "2;1;3")]
+    [DataRow("38;2;1;;3;4", "4")]
+    [DataRow("38;2;256;257;-1", "38;2;0;1;255")]
+    [DataRow("38;5;-1", "38;2;128;128;128")]
+    // Colon-separated sub-parameters.
+    [DataRow("4:", "0")]
+    [DataRow("4;4:0", "0")]
+    [DataRow("4:2", "21")]
+    [DataRow("4:9", "4")]
+    [DataRow(":4;1", "1")]
+    [DataRow("!:3;1", "1")]
+    [DataRow("1:2;31", "31")]
+    [DataRow("38:5", "0")]
+    [DataRow("38:5:196", "38;5;196")]
+    [DataRow("38:2:1:2", "0")]
+    [DataRow("38:2:1:2:3", "38;2;1;2;3")]
+    [DataRow("48:2::1:2:3", "48;2;1;2;3")]
+    [DataRow("58:2:0:1:2:3", "58;2;1;2;3")]
+    [DataRow("38:2:1:2:3:", "38;2;1;2;3")]
+    [DataRow("38:2:0:1:2:3:4", "38;2;1;2;3")]
+    [DataRow("38:2:0:1:2:3:4:5:6", "38;2;1;2;3")]
+    public void ApplyTokens_SgrUnusualParameters_MatchesPlainParameters(string parameters, string plainParameters)
+    {
+        AssertSameSgrStyle(parameters, plainParameters);
+    }
+
+    [TestMethod]
+    public void ApplyTokens_SgrControlCharactersInParameters_MatchesPlainParameters()
+    {
+        // Not data rows, because test reports cannot hold these characters.
+        AssertSameSgrStyle("\t31\r;1", "31;1");
+        AssertSameSgrStyle("31\0;1", "31;1");
+        AssertSameSgrStyle("\0" + "31;1", "1");
+        AssertSameSgrStyle("\u0663\u0661;1", "1");
+    }
+
+    private static void AssertSameSgrStyle(string parameters, string plainParameters)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().WithDimensions(20, 5).Build();
+
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[{parameters}mA\x1b[0m\x1b[{plainParameters}mB"));
+
+        var snapshot = terminal.CreateSnapshot();
+        var actual = snapshot.GetCell(0, 0);
+        var expected = snapshot.GetCell(1, 0);
+        Assert.AreEqual("A", actual.Character);
+        Assert.AreEqual("B", expected.Character);
+        Assert.AreEqual(expected.Attributes, actual.Attributes);
+        Assert.AreEqual(expected.UnderlineStyle, actual.UnderlineStyle);
+        Assert.AreEqual(expected.Foreground, actual.Foreground);
+        Assert.AreEqual(expected.Background, actual.Background);
+        Assert.AreEqual(expected.UnderlineColor, actual.UnderlineColor);
+    }
+
     #endregion
 
     #region ClearScreenToken Tests

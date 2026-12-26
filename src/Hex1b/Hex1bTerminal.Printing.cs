@@ -4,6 +4,72 @@ namespace Hex1b;
 
 public sealed partial class Hex1bTerminal
 {
+    internal static readonly string[] AsciiGraphemes =
+        [.. Enumerable.Range(0, 128).Select(value => ((char)value).ToString())];
+
+    private bool CanWritePlainText() =>
+        !_insertMode && !_pendingGraphemeCombine && _currentHyperlink is null &&
+        GetActiveCharset() != '0' && _sixelGraphicsState.ActivePlacements.Count == 0;
+
+    /// <summary>
+    /// Writes printable ASCII as plain overwrites of row segments. The first or last cell of a segment takes the
+    /// general path when a wrap is pending, margins are active or the text starts or ends inside a wide glyph.
+    /// </summary>
+    private bool WritePlainText(ReadOnlySpan<char> text)
+    {
+        while (!text.IsEmpty)
+        {
+            var right = PrintRightMargin(_cursorY, _cursorX);
+            if (_pendingWrap || _declrmm || _cursorX > right || _screenBuffer[_cursorY, _cursorX].Character == "")
+            {
+                if (!WriteGrapheme(AsciiGraphemes[text[0]], 1, impacts: null))
+                    return false;
+                text = text[1..];
+                if (_pendingWrap || text.IsEmpty)
+                    continue;
+                right = PrintRightMargin(_cursorY, _cursorX);
+            }
+
+            var count = Math.Min(text.Length, right - _cursorX + 1);
+            var row = _screenBuffer.Row(_cursorY, Math.Min(_cursorX + count, right) + 1);
+            if ((_declrmm || row[_cursorX + count - 1].Character == "") && --count == 0)
+                continue;
+            var end = _cursorX + count;
+            if (end <= right && IsGraphemeContinuation(in row[end - 1], in row[end]))
+                SetCell(_cursorY, end, TerminalCell.Empty);
+
+            var writtenAt = _outputTime;
+            var attributes = _cursorProtected ? _currentAttributes | CellAttributes.Protected : _currentAttributes;
+            var style = new TerminalCell(
+                " ", _currentForeground, _currentBackground, attributes, Sequence: 0, writtenAt,
+                TrackedHyperlink: null, _currentUnderlineColor, _currentUnderlineStyle);
+            var sequence = _writeSequence;
+            var cells = row.Slice(_cursorX, count);
+            for (var offset = 0; offset < cells.Length; offset++)
+            {
+                ref var cell = ref cells[offset];
+                cell.TrackedHyperlink?.Release();
+                cell = style with { Character = AsciiGraphemes[text[offset]], Sequence = ++sequence };
+            }
+            _writeSequence = sequence;
+
+            _lastPrintedCell = cells[^1];
+            _hasLastPrintedCell = true;
+            _lastPrintedCellX = end - 1;
+            _lastPrintedCellY = _cursorY;
+            _lastPrintedCellWidth = 1;
+            _cursorX = Math.Min(end, right);
+            _pendingWrap = end > right;
+            text = text[count..];
+        }
+        return true;
+    }
+
+    // A margin scroll can leave a wide head beside a continuation from a different write.
+    private static bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
+        next.IsPartOfWideGrapheme && next.Character == "" &&
+        head.IsPartOfWideGrapheme && head.Character != "";
+
     private int PrintRightMargin(int row, int column) =>
         _declrmm && column >= _marginLeft && column <= _marginRight
             ? _marginRight : LineWidth(row) - 1;
@@ -73,6 +139,7 @@ public sealed partial class Hex1bTerminal
                 SetCell(_cursorY, rightMargin, spacer with
                 {
                     Character = " ",
+                    IsPartOfWideGrapheme = false,
                     IsWideWrapPadding = true,
                     TrackedHyperlink = hyperlink,
                     Attributes = spacer.Attributes | CellAttributes.SoftWrap
@@ -95,20 +162,20 @@ public sealed partial class Hex1bTerminal
             InsertCharacters(graphemeWidth, impacts, printing: true);
         MoveTextAnchorsForWrap(textWrapRowId, textWrapColumn, _cursorY);
 
-        if (_cursorX > 0 && _screenBuffer[_cursorY, _cursorX].Character == "")
-        {
-            var leadingCell = _screenBuffer[_cursorY, _cursorX - 1];
-            if (leadingCell.Character.Length > 0 && leadingCell.Character != " ")
-                SetCell(_cursorY, _cursorX - 1, TerminalCell.Empty, impacts);
-        }
+        ref readonly var currentCell = ref _screenBuffer[_cursorY, _cursorX];
+        if (_cursorX > 0 && currentCell.Character == "" &&
+            IsGraphemeContinuation(in _screenBuffer[_cursorY, _cursorX - 1], in currentCell))
+            SetCell(_cursorY, _cursorX - 1, TerminalCell.Empty, impacts);
         var endColumn = _cursorX + graphemeWidth;
-        if (endColumn <= rightMargin &&
-            _screenBuffer[_cursorY, endColumn].Character == "" &&
-            DisplayWidth.GetGraphemeWidth(_screenBuffer[_cursorY, endColumn - 1].Character) > 1)
-            SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
+        if (graphemeWidth > 0 && endColumn <= rightMargin)
+        {
+            var row = _screenBuffer.Row(_cursorY, endColumn + 1);
+            if (IsGraphemeContinuation(in row[endColumn - 1], in row[endColumn]))
+                SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
+        }
 
         var sequence = ++_writeSequence;
-        var writtenAt = _timeProvider.GetUtcNow();
+        var writtenAt = _outputTime;
         var attributes = source.HasValue ? source.Value.Attributes :
             _cursorProtected ? _currentAttributes | CellAttributes.Protected : _currentAttributes;
         hyperlink?.AddRef();
@@ -118,7 +185,10 @@ public sealed partial class Hex1bTerminal
             source.HasValue ? source.Value.Background : _currentBackground,
             attributes, sequence, writtenAt, hyperlink,
             source.HasValue ? source.Value.UnderlineColor : _currentUnderlineColor,
-            source.HasValue ? source.Value.UnderlineStyle : _currentUnderlineStyle);
+            source.HasValue ? source.Value.UnderlineStyle : _currentUnderlineStyle)
+        {
+            IsPartOfWideGrapheme = graphemeWidth > 1
+        };
         SetCell(_cursorY, _cursorX, cell, impacts);
 
         _lastPrintedCell = cell;
@@ -142,8 +212,7 @@ public sealed partial class Hex1bTerminal
             _cursorX = rightMargin;
             _pendingWrap = true;
         }
-        _pendingGraphemeCombine = _graphemeClusterMode && grapheme.Length > 0 &&
-            grapheme.EnumerateRunes().Last().Value == 0x200D;
+        _pendingGraphemeCombine = _graphemeClusterMode && grapheme.EndsWith('\u200D');
         return true;
     }
 }

@@ -7,6 +7,7 @@ namespace Hex1b.Tests;
 public class UnixPtyWriteResizeDisposeTests
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
+    private static readonly int WouldBlock = OperatingSystem.IsMacOS() ? 35 : 11;
 
     [TestMethod]
     public async Task DisposeAsync_WaitsForInFlightResizeBeforeAbort_AndSubsequentResizeDoesNotTouchClosedFd()
@@ -108,24 +109,26 @@ public class UnixPtyWriteResizeDisposeTests
     {
         var startup = new FakeStartupInterop();
         var io = new FakeIoInterop();
-        var polledTwice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        io.OnPollWrite = (fd, count) =>
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writable = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        io.OnWrite = (_, _) => (-1, WouldBlock);
+        io.OnWaitForWrite = ct =>
         {
-            Assert.AreEqual(FakeStartupInterop.MasterFdValue, fd);
-            if (count >= 2)
-                polledTwice.TrySetResult();
-            return (0, 0, 0);
+            waiting.TrySetResult();
+            return new ValueTask<bool>(writable.Task.WaitAsync(ct));
         };
 
         await using var handle = await StartHandleAsync(startup, io);
 
         var writeTask = handle.WriteAsync("blocked-payload"u8.ToArray(), CancellationToken.None).AsTask();
-        await polledTwice.Task.WaitAsync(Deadline);
+        await waiting.Task.WaitAsync(Deadline);
+        var queuedWrite = handle.WriteAsync("queued-payload"u8.ToArray(), CancellationToken.None).AsTask();
         Assert.IsFalse(writeTask.IsCompleted);
+        Assert.IsFalse(queuedWrite.IsCompleted);
 
         await handle.DisposeAsync().AsTask().WaitAsync(Deadline);
-        await writeTask.WaitAsync(Deadline);
+        await Task.WhenAll(writeTask, queuedWrite).WaitAsync(Deadline);
+        Assert.AreEqual(1, io.WriteCount, "Disposal must not let the queued write touch the descriptor.");
 
         Assert.AreEqual(1, startup.AbortCount);
         Assert.AreEqual(0, io.CallsAfterAbort);
@@ -136,21 +139,20 @@ public class UnixPtyWriteResizeDisposeTests
     {
         var startup = new FakeStartupInterop();
         var io = new FakeIoInterop();
-        var polledTwice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        io.OnPollWrite = (fd, count) =>
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writable = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        io.OnWrite = (_, _) => (-1, WouldBlock);
+        io.OnWaitForWrite = ct =>
         {
-            Assert.AreEqual(FakeStartupInterop.MasterFdValue, fd);
-            if (count >= 2)
-                polledTwice.TrySetResult();
-            return (0, 0, 0);
+            waiting.TrySetResult();
+            return new ValueTask<bool>(writable.Task.WaitAsync(ct));
         };
 
         await using var handle = await StartHandleAsync(startup, io);
         using var cts = new CancellationTokenSource();
 
         var writeTask = handle.WriteAsync("canceled-payload"u8.ToArray(), cts.Token).AsTask();
-        await polledTwice.Task.WaitAsync(Deadline);
+        await waiting.Task.WaitAsync(Deadline);
 
         cts.Cancel();
 
@@ -174,7 +176,7 @@ public class UnixPtyWriteResizeDisposeTests
         var ex = await Assert.ThrowsAsync<OperationCanceledException>(
             () => handle.WriteAsync("ignored"u8.ToArray(), cts.Token).AsTask().WaitAsync(Deadline));
         Assert.AreEqual(cts.Token, ex.CancellationToken);
-        Assert.AreEqual(0, io.PollWriteCount);
+        Assert.AreEqual(0, io.WaitForWriteCount);
         Assert.AreEqual(0, io.WriteCount);
 
         await handle.DisposeAsync().AsTask().WaitAsync(Deadline);
@@ -182,27 +184,129 @@ public class UnixPtyWriteResizeDisposeTests
     }
 
     [TestMethod]
-    public async Task WriteAsync_EagainThenWritable_RetriesInSlowPathWithoutDroppingBytes()
+    public async Task WriteAsync_PartialWriteAndQueuedCancellation_ResumesOnReadiness()
     {
         var startup = new FakeStartupInterop();
         var io = new FakeIoInterop();
-        var eagain = OperatingSystem.IsMacOS() ? 35 : 11;
-        var attempts = 0;
-
+        var writable = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        io.OnWaitForWrite = ct => new ValueTask<bool>(writable.Task.WaitAsync(ct));
         io.OnWrite = (fd, data) =>
         {
             Assert.AreEqual(FakeStartupInterop.MasterFdValue, fd);
-            attempts++;
-            if (attempts == 1)
-                return (-1, eagain);
-            return (data.Length, 0);
+            return io.WriteCount switch
+            {
+                1 => (3, 0),
+                2 => (-1, WouldBlock),
+                _ => (data.Length, 0)
+            };
         };
 
         await using var handle = await StartHandleAsync(startup, io);
-        await handle.WriteAsync("retry-bytes"u8.ToArray(), CancellationToken.None).AsTask().WaitAsync(Deadline);
+        using var cancellation = new CancellationTokenSource();
+        var first = handle.WriteAsync("first"u8.ToArray(), CancellationToken.None).AsTask();
+        var canceled = handle.WriteAsync("discard"u8.ToArray(), cancellation.Token).AsTask();
+        Assert.IsFalse(canceled.IsCompleted);
+        cancellation.Cancel();
+        var ex = await Assert.ThrowsAsync<OperationCanceledException>(() => canceled.WaitAsync(Deadline));
+        Assert.AreEqual(cancellation.Token, ex.CancellationToken);
 
-        Assert.AreEqual(2, attempts);
-        Assert.AreEqual("retry-bytes", Encoding.UTF8.GetString(io.WrittenBytes.ToArray()));
+        Assert.IsFalse(first.IsCompleted, "The first write must wait for a readiness notification.");
+        Assert.AreEqual(1, io.WaitForWriteCount);
+        Assert.AreEqual(2, io.WriteCount);
+        Assert.AreEqual("fir", Encoding.UTF8.GetString(io.WrittenBytes.ToArray()));
+
+        var last = handle.WriteAsync("last"u8.ToArray(), CancellationToken.None).AsTask();
+        writable.SetResult(true);
+        await Task.WhenAll(first, last).WaitAsync(Deadline);
+        Assert.AreEqual("firstlast", Encoding.UTF8.GetString(io.WrittenBytes.ToArray()));
+    }
+
+    [TestMethod]
+    [TestCategory("Unix")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WriteAsync_BackpressuredRealPty_ResumesInOrderOrCancels(bool cancelWrite)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+            Assert.Inconclusive("Requires a Unix PTY.");
+
+        var handle = new UnixPtyHandle();
+        var release = Path.Combine(Path.GetTempPath(), $"hex1b-pty-{Guid.NewGuid():N}");
+        var payload = new byte[1024 * 1024];
+        Array.Fill(payload, (byte)'A');
+        var trailer = "BBBB"u8.ToArray();
+        var expectedLength = payload.Length + trailer.Length;
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await handle.StartAsync("/bin/sh", ["-c", "stty raw -echo; printf R; " +
+                $"while [ ! -f \"$1\" ]; do sleep 0.01; done; exec head -c {expectedLength}", "fixture", release],
+                null, new() { ["PATH"] = "/usr/bin:/bin" }, 80, 24, CancellationToken.None).WaitAsync(Deadline);
+            var ready = await handle.ReadAsync(CancellationToken.None).AsTask().WaitAsync(Deadline);
+            TestSeq.AreEqual("R"u8.ToArray(), ready.ToArray());
+
+            // Check that the call itself returns while the slave is not reading.
+            var write = (await Task.Run(() => handle.WriteAsync(payload, cancellation.Token)).WaitAsync(Deadline)).AsTask();
+            Assert.IsFalse(write.IsCompleted);
+            if (cancelWrite)
+            {
+                cancellation.Cancel();
+                var ex = await Assert.ThrowsAsync<OperationCanceledException>(() => write.WaitAsync(Deadline));
+                Assert.AreEqual(cancellation.Token, ex.CancellationToken);
+            }
+            else
+            {
+                var secondWrite = (await Task.Run(() => handle.WriteAsync(trailer, cancellation.Token)).WaitAsync(Deadline)).AsTask();
+                File.WriteAllText(release, "");
+                using var output = new MemoryStream();
+                while (true)
+                {
+                    var bytes = await handle.ReadAsync(CancellationToken.None).AsTask().WaitAsync(Deadline);
+                    if (bytes.IsEmpty)
+                        break;
+                    output.Write(bytes.Span);
+                    Assert.IsLessThanOrEqualTo(expectedLength, output.Length);
+                }
+                await Task.WhenAll(write, secondWrite).WaitAsync(Deadline);
+                var bytesReceived = output.ToArray();
+                Assert.AreEqual(expectedLength, bytesReceived.Length);
+                Assert.AreEqual(payload.Length, Array.IndexOf(bytesReceived, (byte)'B'),
+                    "The second writer must not splice its payload into the first write.");
+                Assert.IsTrue(bytesReceived.AsSpan(0, payload.Length).SequenceEqual(payload));
+                TestSeq.AreEqual(trailer, bytesReceived[payload.Length..]);
+                Assert.AreEqual(0, await handle.WaitForExitAsync(CancellationToken.None).WaitAsync(Deadline));
+            }
+        }
+        finally
+        {
+            handle.Kill(9);
+            await handle.DisposeAsync().AsTask().WaitAsync(Deadline);
+            File.Delete(release);
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Unix")]
+    [DataRow(0, 0)]
+    [DataRow(10, 20)]
+    public async Task StartAndResize_WithCellPixelSize_ReportTerminalSizeInPixels(int cellWidth, int cellHeight)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("Requires a Unix PTY.");
+            return;
+        }
+
+        await using var handle = new UnixPtyHandle(cellPixelWidth: cellWidth, cellPixelHeight: cellHeight);
+        await handle.StartAsync("/bin/sh", ["-c", "sleep 60"], null, new(), 80, 24, CancellationToken.None).WaitAsync(Deadline);
+
+        Assert.AreEqual(0, UnixTerminalInterop.GetWindowPixelSize(handle.MasterFileDescriptor, out var width, out var height));
+        Assert.AreEqual((80 * cellWidth, 24 * cellHeight), (width, height));
+
+        handle.Resize(100, 30);
+
+        Assert.AreEqual(0, UnixTerminalInterop.GetWindowPixelSize(handle.MasterFileDescriptor, out width, out height));
+        Assert.AreEqual((100 * cellWidth, 30 * cellHeight), (width, height));
     }
 
     [TestMethod]
@@ -330,44 +434,31 @@ public class UnixPtyWriteResizeDisposeTests
 
     private sealed class FakeIoInterop : IUnixPtyIoInterop
     {
-        private const short PollOut = 0x0004;
         private readonly object _gate = new();
         private volatile bool _aborted;
 
         public List<byte> WrittenBytes { get; } = [];
-        public int PollWriteCount { get; private set; }
+        public int WaitForWriteCount { get; private set; }
         public int WriteCount { get; private set; }
         public int ResizeCount { get; private set; }
         public int CallsAfterAbort { get; private set; }
 
-        public Func<int, int, (int Result, short Revents, int Error)>? OnPollWrite { get; set; }
+        public Func<CancellationToken, ValueTask<bool>>? OnWaitForWrite { get; set; }
         public Func<int, byte[], (nint Result, int Error)>? OnWrite { get; set; }
         public Action<int>? OnResize { get; set; }
 
         public void MarkAborted() => _aborted = true;
 
-        public int PollWrite(int fd, int timeoutMs, out short revents, out int error)
+        public ValueTask<bool> WaitForWriteAsync(UnixPtyHandle owner, CancellationToken ct)
         {
-            int count;
             lock (_gate)
             {
-                PollWriteCount++;
-                count = PollWriteCount;
+                WaitForWriteCount++;
                 if (_aborted)
                     CallsAfterAbort++;
             }
 
-            if (OnPollWrite is not null)
-            {
-                var (result, re, err) = OnPollWrite(fd, count);
-                revents = re;
-                error = err;
-                return result;
-            }
-
-            revents = PollOut;
-            error = 0;
-            return 1;
+            return OnWaitForWrite?.Invoke(ct) ?? ValueTask.FromResult(true);
         }
 
         public nint Write(int fd, ReadOnlySpan<byte> data, out int error)

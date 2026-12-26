@@ -1,3 +1,4 @@
+using System.Collections;
 using Hex1b.Reflow;
 
 namespace Hex1b;
@@ -13,10 +14,15 @@ namespace Hex1b;
 /// row enters the buffer, and <see cref="TrackedObject{T}.Release"/> when it is
 /// evicted or the buffer is cleared.
 /// </para>
+/// <para>
+/// As a list it shows the retained rows, oldest first, without copying them. A reader must hold the terminal lock
+/// for as long as it uses the list.
+/// </para>
 /// </remarks>
-internal sealed class ScrollbackBuffer
+internal sealed class ScrollbackBuffer : IReadOnlyList<ScrollbackEntry>
 {
-    private readonly ScrollbackRow[] _rows;
+    private readonly PackedScrollbackRow[] _rows;
+    private readonly PackedScrollbackRow.Packer _packer = new();
     private readonly long[] _rowIds;
     private readonly Action<ScrollbackPrunedRow>? _rowPruned;
     private int _head; // Next write position
@@ -39,7 +45,7 @@ internal sealed class ScrollbackBuffer
         if (capacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(capacity), "Capacity must be positive.");
 
-        _rows = new ScrollbackRow[capacity];
+        _rows = new PackedScrollbackRow[capacity];
         _rowIds = new long[capacity];
         _rowPruned = rowPruned;
         Capacity = capacity;
@@ -56,23 +62,43 @@ internal sealed class ScrollbackBuffer
     public int Count => _count;
 
     /// <summary>
+    /// The identity of the first retained row, or of the next row to be added when the buffer is empty.
+    /// </summary>
+    internal long FirstRowId => _nextRowId - _count;
+
+    /// <summary>
+    /// Whether the last row that left the buffer soft-wraps into the first retained one, or null when unknown.
+    /// </summary>
+    internal bool? FirstRowContinues { get; set; } = false;
+
+    /// <summary>
     /// Adds a row to the buffer. If the buffer is full, the oldest row is evicted
     /// and its tracked object references are released.
     /// </summary>
-    /// <param name="cells">The cell data for the row. This array is stored directly (caller must not reuse it).</param>
+    /// <param name="cells">The cell data for the row. The buffer keeps its own copy.</param>
     /// <param name="originalWidth">The terminal width when this row was captured.</param>
     /// <param name="timestamp">When the row was scrolled off screen.</param>
     /// <returns>The evicted row if the buffer was full; otherwise <c>null</c>.</returns>
     public ScrollbackRow? Push(TerminalCell[] cells, int originalWidth, DateTimeOffset timestamp)
-        => PushWithIdentity(cells, originalWidth, timestamp).EvictedRow;
+        => PushWithIdentity(cells, originalWidth, timestamp).EvictedRow?.Unpack();
 
     internal ScrollbackPushResult PushWithIdentity(
-        TerminalCell[] cells,
+        ReadOnlySpan<TerminalCell> cells,
         int originalWidth,
         DateTimeOffset timestamp,
-        LineRendition rendition = LineRendition.SingleWidth)
+        LineRendition rendition = LineRendition.SingleWidth) =>
+        PushWithIdentity(cells, blankCount: 0, blank: default, originalWidth, timestamp, rendition);
+
+    internal ScrollbackPushResult PushWithIdentity(
+        ReadOnlySpan<TerminalCell> cells,
+        int blankCount,
+        TerminalCell blank,
+        int originalWidth,
+        DateTimeOffset timestamp,
+        LineRendition rendition,
+        long textRowId = 0)
     {
-        ScrollbackRow? evicted = null;
+        PackedScrollbackRow? evicted = null;
         long? evictedRowId = null;
 
         // Evict oldest row if full
@@ -80,22 +106,21 @@ internal sealed class ScrollbackBuffer
         {
             evicted = _rows[_head];
             evictedRowId = _rowIds[_head];
-            ReleaseTrackedObjects(evicted.Value);
+            evicted.ReleaseReferences();
+            FirstRowContinues = evicted.IsSoftWrapped;
         }
         else
         {
             _count++;
         }
 
-        // AddRef tracked objects in the new row
-        for (int i = 0; i < cells.Length; i++)
-        {
-            cells[i].TrackedHyperlink?.AddRef();
-        }
+        var row = _packer.Pack(cells, blankCount, blank, originalWidth, timestamp, rendition);
+        row.TextRowId = textRowId;
+        row.AddReferences();
 
         var rowId = _nextRowId;
         _nextRowId = checked(_nextRowId + 1);
-        _rows[_head] = new ScrollbackRow(cells, originalWidth, timestamp) { Rendition = rendition };
+        _rows[_head] = row;
         _rowIds[_head] = rowId;
         _head = (_head + 1) % Capacity;
 
@@ -106,7 +131,8 @@ internal sealed class ScrollbackBuffer
             _rowPruned?.Invoke(new ScrollbackPrunedRow(
                 evictedRowId.Value,
                 successorRowId,
-                ScrollbackPruneReason.Capacity));
+                ScrollbackPruneReason.Capacity,
+                evicted!.TextRowId));
         }
 
         return new ScrollbackPushResult(
@@ -152,12 +178,32 @@ internal sealed class ScrollbackBuffer
         return result;
     }
 
+    public ScrollbackEntry this[int index] => GetEntryAt(index);
+
+    public IEnumerator<ScrollbackEntry> GetEnumerator()
+    {
+        for (var index = 0; index < _count; index++)
+            yield return GetEntryAt(index);
+    }
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
     internal ScrollbackEntry GetEntryAt(int index)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(index);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, _count);
-        var slot = ((_count == Capacity ? _head : 0) + index) % Capacity;
+        // Runs for every cell of history that a frame shows, so it wraps around without a division.
+        var slot = (_count == Capacity ? _head : 0) + index;
+        if (slot >= Capacity)
+            slot -= Capacity;
         return new ScrollbackEntry(_rowIds[slot], _rows[slot]);
+    }
+
+    /// <summary>Takes the identity in text coordinates away from all rows.</summary>
+    internal void ResetTextRowIds()
+    {
+        for (var index = 0; index < _count; index++)
+            GetEntryAt(index).Packed.TextRowId = 0;
     }
 
     /// <summary>
@@ -169,18 +215,21 @@ internal sealed class ScrollbackBuffer
             return;
 
         int startIndex = _count == Capacity ? _head : 0;
+        FirstRowContinues = GetEntryAt(_count - 1).Packed.IsSoftWrapped;
 
         for (int i = 0; i < _count; i++)
         {
             int idx = (startIndex + i) % Capacity;
-            ReleaseTrackedObjects(_rows[idx]);
+            _rows[idx].ReleaseReferences();
             var rowId = _rowIds[idx];
-            _rows[idx] = default;
+            var textRowId = _rows[idx].TextRowId;
+            _rows[idx] = null!;
             _rowIds[idx] = 0;
             _rowPruned?.Invoke(new ScrollbackPrunedRow(
                 rowId,
                 SuccessorRowId: null,
-                ScrollbackPruneReason.Clear));
+                ScrollbackPruneReason.Clear,
+                textRowId));
         }
 
         _head = 0;
@@ -195,8 +244,8 @@ internal sealed class ScrollbackBuffer
         for (var i = 0; i < _count; i++)
         {
             var index = (startIndex + i) % Capacity;
-            ReleaseTrackedObjects(_rows[index]);
-            _rows[index] = default;
+            _rows[index].ReleaseReferences();
+            _rows[index] = null!;
             _rowIds[index] = 0;
         }
 
@@ -204,20 +253,18 @@ internal sealed class ScrollbackBuffer
         _count = 0;
 
         var discarded = Math.Max(0, rows.Count - Capacity);
+        if (discarded > 0)
+            FirstRowContinues = rows[discarded - 1].Cells is [.., { IsSoftWrap: true }];
         for (var rowIndex = discarded; rowIndex < rows.Count; rowIndex++)
         {
-            var row = rows[rowIndex];
-            for (var cellIndex = 0; cellIndex < row.Cells.Length; cellIndex++)
-            {
-                row.Cells[cellIndex].TrackedHyperlink?.AddRef();
-            }
+            var source = rows[rowIndex];
+            var row = _packer.Pack(
+                source.Cells, blankCount: 0, blank: default, source.OriginalWidth, timestamp, source.Rendition);
+            row.AddReferences();
 
             var id = _nextRowId;
             _nextRowId = checked(_nextRowId + 1);
-            _rows[_head] = new ScrollbackRow(
-                row.Cells,
-                row.OriginalWidth,
-                timestamp) { Rendition = row.Rendition };
+            _rows[_head] = row;
             _rowIds[_head] = id;
             _head = (_head + 1) % Capacity;
             _count++;
@@ -226,16 +273,5 @@ internal sealed class ScrollbackBuffer
         return new ScrollbackReplacementResult(
             GetEntries(_count),
             discarded);
-    }
-
-    private static void ReleaseTrackedObjects(ScrollbackRow row)
-    {
-        if (row.Cells is null)
-            return;
-
-        for (int i = 0; i < row.Cells.Length; i++)
-        {
-            row.Cells[i].TrackedHyperlink?.Release();
-        }
     }
 }

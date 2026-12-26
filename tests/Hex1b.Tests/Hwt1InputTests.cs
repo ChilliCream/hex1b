@@ -112,7 +112,7 @@ public class Hwt1InputTests
 
     [TestMethod]
     [DataRow("")]
-    [DataRow("hello\r\n世界😀")]
+    [DataRow("hello 世界😀")]
     public void EncodePaste_ModeChanges_PreservesTextAndOnlyAddsRequestedMarkers(string text)
     {
         using var workload = new Hex1bAppWorkloadAdapter();
@@ -123,6 +123,34 @@ public class Hwt1InputTests
         Assert.AreEqual("\x1b[200~" + text + "\x1b[201~", Hwt1Input.EncodePaste(text, terminal));
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?2004l"));
         Assert.AreEqual(text, Hwt1Input.EncodePaste(text, terminal));
+    }
+
+    [TestMethod]
+    [DataRow("a\nb\n", "a\rb\r")]
+    [DataRow("a\r\nb\r\n", "a\rb\r")]
+    [DataRow("a\rb\n\r\nc", "a\rb\r\rc")]
+    public void EncodePaste_LineBreaks_ArriveAsEnterUnlessThePasteIsBracketed(string text, string expected)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
+
+        Assert.AreEqual(expected, Hwt1Input.EncodePaste(text, terminal));
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?2004h"));
+        Assert.AreEqual("\x1b[200~" + text + "\x1b[201~", Hwt1Input.EncodePaste(text, terminal));
+    }
+
+    [TestMethod]
+    [DataRow("a\x1b[201~\rb", "a [201~\rb")]
+    [DataRow("a\u0003b\u007fc\u009b201~", "a b c 201~")]
+    [DataRow("a\tb", "a\tb")]
+    public void EncodePaste_ControlCharacters_ReplacesAllButTabsAndLineBreaks(string text, string expected)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(workload).WithHeadless().Build();
+
+        Assert.AreEqual(expected, Hwt1Input.EncodePaste(text, terminal));
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?2004h"));
+        Assert.AreEqual("\x1b[200~" + expected + "\x1b[201~", Hwt1Input.EncodePaste(text, terminal));
     }
 
     [TestMethod]

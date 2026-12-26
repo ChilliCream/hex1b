@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { LIMITS } from "../.build/protocol.js";
 import { TransportSession } from "../.build/transport-session.js";
 
 function session(t, connect, onFrame = async () => {}) {
@@ -115,10 +116,10 @@ test("Control queue is bounded while a send stalls", async t => {
   assert.match(s.errors[0].message, /bounded capacity/);
 });
 
-test("Control queue permits exactly 1 MiB including the active send, then fails", async t => {
+test("Control queue takes the largest command and the control after it, then fails", async t => {
   const s = session(t, () => ({ send: () => new Promise(() => {}), dispose() {} }));
   await s.ready;
-  const pending = Array.from({ length: 16 }, () => s.value.send("x".repeat(64 * 1024)).catch(error => error));
+  const pending = ["x".repeat(LIMITS.commandBytes), "x"].map(control => s.value.send(control).catch(error => error));
   await nextTurn();
   assert.deepEqual(s.errors, []);
   pending.push(s.value.send("x").catch(error => error));

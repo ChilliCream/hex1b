@@ -34,7 +34,7 @@ public sealed class ScrollbackRowEventArgs
     public int OriginalWidth { get; }
 
     /// <summary>
-    /// When the row was scrolled off screen.
+    /// When the row was scrolled off screen. Rows that one batch of output scrolls off share the same time.
     /// </summary>
     public DateTimeOffset Timestamp { get; }
 }
