@@ -17,6 +17,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private volatile bool _disposed;
     private readonly object _lifecycleLock = new();
     private readonly object _readLock = new();
+    private readonly SemaphoreSlim _writeLock = new(1);
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private readonly TimeSpan _startupTimeout;
     private readonly TimeProvider _timeProvider;
@@ -335,129 +336,91 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         _readChanged = null;
     }
     
-    public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
     {
-        if (ct.IsCancellationRequested)
-            return ValueTask.FromCanceled(ct);
-
+        ct.ThrowIfCancellationRequested();
         if (data.IsEmpty || _disposed || _masterFd < 0)
-            return ValueTask.CompletedTask;
+            return;
 
-        if (!TryAcquireMasterFd(out var fd))
-            return ValueTask.CompletedTask;
-
-        var offset = 0;
-        bool stop;
-        try
-        {
-            stop = TryWriteAvailable(fd, data.Span, ref offset, ct);
-        }
-        finally
-        {
-            ReleaseMasterFd();
-        }
-
-        if (ct.IsCancellationRequested && offset < data.Length)
-            return ValueTask.FromCanceled(ct);
-
-        if (stop || offset >= data.Length || _disposed)
-            return ValueTask.CompletedTask;
-
-        return new ValueTask(WriteSlowAsync(data, offset, ct));
-    }
-
-    private bool TryWriteAvailable(int fd, ReadOnlySpan<byte> data, ref int offset, CancellationToken ct)
-    {
-        while (offset < data.Length && !_disposed && !ct.IsCancellationRequested)
-        {
-            var pollResult = _ioInterop.PollWrite(fd, 0, out var revents, out var pollErr);
-            if (pollResult < 0)
-            {
-                if (pollErr == 4) // EINTR
-                    continue;
-                return true;
-            }
-
-            if (pollResult == 0)
-                return false;
-
-            if ((revents & POLLOUT) == 0)
-                return true;
-
-            var written = _ioInterop.Write(fd, data[offset..], out var writeErr);
-            if (written < 0)
-            {
-                if (writeErr == 4) // EINTR
-                    continue;
-                if (IsWouldBlock(writeErr))
-                    return false;
-                return true;
-            }
-
-            if (written == 0)
-                return true;
-
-            offset += (int)written;
-        }
-
-        return true;
-    }
-
-    private async Task WriteSlowAsync(ReadOnlyMemory<byte> data, int offset, CancellationToken ct)
-    {
         CancellationTokenSource? linked = null;
+        CancellationToken WaitToken() => ct.CanBeCanceled
+            ? (linked ??= CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCancellation.Token)).Token
+            : _lifetimeCancellation.Token;
+
+        var entered = _writeLock.Wait(0);
         try
         {
-            if (ct.IsCancellationRequested)
-                throw new OperationCanceledException(ct);
-
-            if (_disposed)
-                return;
-
-            linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCancellation.Token);
-
-            while (offset < data.Length && !_disposed)
+            if (!entered)
             {
-                try
-                {
-                    await Task.Delay(5, linked.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException(ct);
-                }
-                catch (OperationCanceledException) when (_disposed || _lifetimeCancellation.IsCancellationRequested)
-                {
-                    return;
-                }
+                await _writeLock.WaitAsync(WaitToken()).ConfigureAwait(false);
+                entered = true;
+            }
 
-                if (!TryAcquireMasterFd(out var fd))
+            // Keep the whole payload serialized even when the slave stops draining it.
+            var offset = 0;
+            while (true)
+            {
+                var stop = TryWriteAvailable(data.Span, ref offset, ct);
+                if (offset == data.Length)
                     return;
 
-                bool stop;
-                try
-                {
-                    stop = TryWriteAvailable(fd, data.Span, ref offset, ct);
-                }
-                finally
-                {
-                    ReleaseMasterFd();
-                }
-
-                if (ct.IsCancellationRequested && offset < data.Length)
-                    throw new OperationCanceledException(ct);
-
+                ct.ThrowIfCancellationRequested();
                 if (stop)
                     return;
+
+                var writable = await _ioInterop.WaitForWriteAsync(this, WaitToken()).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (!writable)
+                    return;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(ct);
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            // Disposal cancels pending writers, but is not caller cancellation.
         }
         catch (ObjectDisposedException) when (_disposed)
         {
-            // _lifetimeCancellation was already disposed during teardown.
+            // Disposal finished before we could get the lifetime token.
         }
         finally
         {
             linked?.Dispose();
+            if (entered)
+                _writeLock.Release();
+        }
+    }
+
+    private bool TryWriteAvailable(ReadOnlySpan<byte> data, ref int offset, CancellationToken ct)
+    {
+        if (!TryAcquireMasterFd(out var fd))
+            return true;
+
+        try
+        {
+            while (offset < data.Length && !_disposed && !ct.IsCancellationRequested)
+            {
+                var written = _ioInterop.Write(fd, data[offset..], out var error);
+                if (written < 0)
+                {
+                    if (error == 4) // EINTR
+                        continue;
+                    return !IsWouldBlock(error);
+                }
+
+                if (written == 0)
+                    return true;
+
+                offset += (int)written;
+            }
+            return true;
+        }
+        finally
+        {
+            ReleaseMasterFd();
         }
     }
 
@@ -527,13 +490,21 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         if (TryPollExitNonBlocking() || _exitTcs.Task.IsCompleted)
             return await _exitTcs.Task.ConfigureAwait(false);
 
+        if (TryUsePoller())
+            UnixPtyPoller.Shared.RegisterExitWatcher(this);
+        return await _exitTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    internal bool TryUsePoller()
+    {
         lock (_lifecycleLock)
         {
-            _pollerUsed = true;
-        }
+            if (_disposed)
+                return false;
 
-        UnixPtyPoller.Shared.RegisterExitWatcher(this);
-        return await _exitTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+            _pollerUsed = true;
+            return true;
+        }
     }
 
     internal bool TryPollExitNonBlocking()
@@ -651,8 +622,6 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_wait", SetLastError = true)]
     private static partial int pty_wait(int pid, int timeoutMs, out int status);
-
-    private const short POLLOUT = 0x0004;
 
     [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
     private static partial nint read(int fd, ref byte buf, nuint count);

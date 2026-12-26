@@ -4,16 +4,8 @@ namespace Hex1b;
 
 internal sealed partial class NativeUnixPtyIoInterop(int cellPixelWidth = 0, int cellPixelHeight = 0) : IUnixPtyIoInterop
 {
-    private const short POLLOUT = 0x0004;
-
-    public int PollWrite(int fd, int timeoutMs, out short revents, out int error)
-    {
-        var pollFd = new PollFd { fd = fd, events = POLLOUT };
-        var result = Poll(ref pollFd, 1, timeoutMs);
-        error = result < 0 ? Marshal.GetLastPInvokeError() : 0;
-        revents = pollFd.revents;
-        return result;
-    }
+    public ValueTask<bool> WaitForWriteAsync(UnixPtyHandle owner, CancellationToken ct)
+        => UnixPtyPoller.Shared.WaitForWriteAsync(owner, ct);
 
     public nint Write(int fd, ReadOnlySpan<byte> data, out int error)
     {
@@ -36,17 +28,6 @@ internal sealed partial class NativeUnixPtyIoInterop(int cellPixelWidth = 0, int
 
     public int Resize(int fd, int width, int height)
         => PtyResize(fd, width, height, width * cellPixelWidth, height * cellPixelHeight);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PollFd
-    {
-        public int fd;
-        public short events;
-        public short revents;
-    }
-
-    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
-    private static partial int Poll(ref PollFd fds, nuint nfds, int timeoutMs);
 
     [LibraryImport("libc", EntryPoint = "write", SetLastError = true)]
     private static unsafe partial nint WriteBytes(int fd, byte* buf, nuint count);
