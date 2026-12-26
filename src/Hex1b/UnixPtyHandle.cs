@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.InteropServices;
 
@@ -16,6 +17,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private volatile bool _disposed;
     private readonly object _lifecycleLock = new();
     private readonly object _readLock = new();
+    private readonly SemaphoreSlim _writeLock = new(1);
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private readonly TimeSpan _startupTimeout;
     private readonly TimeProvider _timeProvider;
@@ -28,11 +30,25 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     private bool _childReaped;
     private volatile bool _pollerUsed;
     private readonly TaskCompletionSource<int> _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly byte[] _readBuffer = new byte[4096];
+    // Output that the poller thread reads ahead while the terminal applies the previous batch.
+    // The size limits both a batch, which the terminal applies under its lock, and how far a
+    // program can write ahead of a busy terminal.
+    private readonly byte[] _readBuffer = new byte[8 * 1024];
+    private int _readCount;
+    // Bound the drain by bytes, not time: a paused consumer must not lose the child's tail.
+    // The budget exceeds the kernel PTY queues but cannot be replenished by descendants.
+    private const int PostExitDrainLimit = 1024 * 1024;
+    private int? _postExitBytesRemaining;
+    private bool _readRegistered;
+    private bool _readEnded;
+    private volatile bool _readPaused;
+    private TaskCompletionSource? _readChanged;
     
     public int ProcessId => _childPid;
     internal int MasterFileDescriptor => _masterFd;
     internal bool IsDisposedForPoller => _disposed;
+    internal int PollFileDescriptor => _readPaused ? -1 : _masterFd;
+    internal bool IsDrainingAfterExit => _postExitBytesRemaining.HasValue;
 
     public UnixPtyHandle(TimeSpan? startupTimeout = null, int cellPixelWidth = 0, int cellPixelHeight = 0)
         : this(startupTimeout ?? UnixPtyStartupOptions.DefaultTimeout, TimeProvider.System,
@@ -214,203 +230,197 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         return fileName;
     }
     
-    public ValueTask<ReadOnlyMemory<byte>> ReadAsync(CancellationToken ct)
+    public async ValueTask<ReadOnlyMemory<byte>> ReadAsync(CancellationToken ct)
     {
-        if (ct.IsCancellationRequested)
-            return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+        ReadOnlyMemory<byte> output;
+        while (!TryTakeOutput(ct, out output, out var changed))
+            await changed.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return output;
+    }
 
-        int fd;
+    // Takes everything that is buffered. False means that there is nothing yet; changed then
+    // completes on new output, end of output, or disposal.
+    private bool TryTakeOutput(CancellationToken ct, out ReadOnlyMemory<byte> output, [NotNullWhen(false)] out Task? changed)
+    {
+        output = ReadOnlyMemory<byte>.Empty;
+        changed = null;
         lock (_readLock)
         {
-            fd = _masterFd;
-            if (fd < 0 || _disposed)
-                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-
-            // Non-blocking check avoids bouncing ready PTY data through the background poller.
-            var pollFd = new PollFd { fd = fd, events = POLLIN };
-            int result = poll(ref pollFd, 1, 0);
-            if (result < 0)
-            {
-                if (Marshal.GetLastPInvokeError() != 4) // !EINTR
-                    return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-            }
-            else if (result > 0)
-            {
-                if ((pollFd.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
-                    return ValueTask.FromResult(ReadReadyFdLocked(fd, _readBuffer));
-
-                // POLLNVAL: the descriptor is not open.
-                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-            }
-            else if (!IsChildRunning(_childPid))
-            {
-                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
-            }
-
-            _pollerUsed = true;
-        }
-
-        return UnixPtyPoller.Shared.EnqueueReadAsync(this, fd, ct);
-    }
-
-    internal ReadOnlyMemory<byte> ReadReadyFd(int expectedFd, byte[] buffer)
-    {
-        lock (_readLock)
-        {
-            if (_disposed || _masterFd != expectedFd || expectedFd < 0)
-                return ReadOnlyMemory<byte>.Empty;
-
-            return ReadReadyFdLocked(expectedFd, buffer);
-        }
-    }
-
-    internal bool IsChildAliveForRead()
-        => !_disposed && IsChildRunning(_childPid);
-
-    private static ReadOnlyMemory<byte> ReadReadyFdLocked(int fd, byte[] buffer)
-    {
-        while (true)
-        {
-            nint bytesRead = read(fd, buffer, (nuint)buffer.Length);
-            if (bytesRead < 0)
-            {
-                if (Marshal.GetLastPInvokeError() == 4) // EINTR
-                    continue;
-                return ReadOnlyMemory<byte>.Empty;
-            }
-
-            if (bytesRead == 0)
-                return ReadOnlyMemory<byte>.Empty;
-
-            var resultBuf = new byte[bytesRead];
-            Array.Copy(buffer, resultBuf, (int)bytesRead);
-            return new ReadOnlyMemory<byte>(resultBuf);
-        }
-    }
-    
-    public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
-    {
-        if (ct.IsCancellationRequested)
-            return ValueTask.FromCanceled(ct);
-
-        if (data.IsEmpty || _disposed || _masterFd < 0)
-            return ValueTask.CompletedTask;
-
-        if (!TryAcquireMasterFd(out var fd))
-            return ValueTask.CompletedTask;
-
-        var offset = 0;
-        bool stop;
-        try
-        {
-            stop = TryWriteAvailable(fd, data.Span, ref offset, ct);
-        }
-        finally
-        {
-            ReleaseMasterFd();
-        }
-
-        if (ct.IsCancellationRequested && offset < data.Length)
-            return ValueTask.FromCanceled(ct);
-
-        if (stop || offset >= data.Length || _disposed)
-            return ValueTask.CompletedTask;
-
-        return new ValueTask(WriteSlowAsync(data, offset, ct));
-    }
-
-    private bool TryWriteAvailable(int fd, ReadOnlySpan<byte> data, ref int offset, CancellationToken ct)
-    {
-        while (offset < data.Length && !_disposed && !ct.IsCancellationRequested)
-        {
-            var pollResult = _ioInterop.PollWrite(fd, 0, out var revents, out var pollErr);
-            if (pollResult < 0)
-            {
-                if (pollErr == 4) // EINTR
-                    continue;
+            if (ct.IsCancellationRequested || _disposed || _masterFd < 0)
                 return true;
-            }
 
-            if (pollResult == 0)
+            if (_readCount == 0)
+            {
+                if (_readEnded)
+                    return true;
+
+                if (!_readRegistered)
+                {
+                    _pollerUsed = true;
+                    UnixPtyPoller.Shared.RegisterReader(this);
+                    _readRegistered = true;
+                }
+
+                _readChanged ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                changed = _readChanged.Task;
                 return false;
-
-            if ((revents & POLLOUT) == 0)
-                return true;
-
-            var written = _ioInterop.Write(fd, data[offset..], out var writeErr);
-            if (written < 0)
-            {
-                if (writeErr == 4) // EINTR
-                    continue;
-                if (IsWouldBlock(writeErr))
-                    return false;
-                return true;
             }
 
-            if (written == 0)
+            output = _readBuffer.AsSpan(0, _readCount).ToArray();
+            _readCount = 0;
+            if (!_readPaused)
                 return true;
-
-            offset += (int)written;
+            _readPaused = false;
         }
 
+        UnixPtyPoller.Shared.Wake();
         return true;
     }
 
-    private async Task WriteSlowAsync(ReadOnlyMemory<byte> data, int offset, CancellationToken ct)
+    // Called by the poller with space in the read buffer. Returns false at end of output.
+    internal bool ReadReadyFd(int expectedFd)
     {
+        lock (_readLock)
+        {
+            if (_disposed || _masterFd != expectedFd)
+                return false;
+
+            var capacity = Math.Min(_readBuffer.Length - _readCount, _postExitBytesRemaining ?? int.MaxValue);
+            nint bytesRead;
+            do
+            {
+                bytesRead = read(expectedFd, ref _readBuffer[_readCount], (nuint)capacity);
+            } while (bytesRead < 0 && Marshal.GetLastPInvokeError() == 4); // EINTR
+
+            // While the child is alive, a flush can invalidate a readable notification.
+            if (bytesRead < 0 && IsWouldBlock(Marshal.GetLastPInvokeError()) && _postExitBytesRemaining is null)
+                return true;
+
+            if (bytesRead > 0)
+            {
+                _readCount += (int)bytesRead;
+                _readPaused = _readCount == _readBuffer.Length;
+                _postExitBytesRemaining -= (int)bytesRead;
+                if (_postExitBytesRemaining != 0)
+                {
+                    NotifyReader();
+                    return true;
+                }
+            }
+
+            EndOutput();
+            return false;
+        }
+    }
+
+    // Called by the poller thread. Reap even without a waiter: a descendant can keep the
+    // slave open, while the terminal waits for EOF before asking for the exit status.
+    internal void PollChildExitForRead()
+    {
+        if (!IsDrainingAfterExit && TryPollExitNonBlocking())
+            _postExitBytesRemaining = PostExitDrainLimit;
+    }
+
+    internal void EndOutput()
+    {
+        lock (_readLock)
+        {
+            _readEnded = true;
+            NotifyReader();
+        }
+    }
+
+    private void NotifyReader()
+    {
+        _readChanged?.TrySetResult();
+        _readChanged = null;
+    }
+
+    public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (data.IsEmpty || _disposed || _masterFd < 0)
+            return;
+
         CancellationTokenSource? linked = null;
+        CancellationToken WaitToken() => ct.CanBeCanceled
+            ? (linked ??= CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCancellation.Token)).Token
+            : _lifetimeCancellation.Token;
+
+        var entered = _writeLock.Wait(0);
         try
         {
-            if (ct.IsCancellationRequested)
-                throw new OperationCanceledException(ct);
-
-            if (_disposed)
-                return;
-
-            linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCancellation.Token);
-
-            while (offset < data.Length && !_disposed)
+            if (!entered)
             {
-                try
-                {
-                    await Task.Delay(5, linked.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException(ct);
-                }
-                catch (OperationCanceledException) when (_disposed || _lifetimeCancellation.IsCancellationRequested)
-                {
-                    return;
-                }
+                await _writeLock.WaitAsync(WaitToken()).ConfigureAwait(false);
+                entered = true;
+            }
 
-                if (!TryAcquireMasterFd(out var fd))
+            // Keep the whole payload serialized even when the slave stops draining it.
+            var offset = 0;
+            while (true)
+            {
+                var stop = TryWriteAvailable(data.Span, ref offset, ct);
+                if (offset == data.Length)
                     return;
 
-                bool stop;
-                try
-                {
-                    stop = TryWriteAvailable(fd, data.Span, ref offset, ct);
-                }
-                finally
-                {
-                    ReleaseMasterFd();
-                }
-
-                if (ct.IsCancellationRequested && offset < data.Length)
-                    throw new OperationCanceledException(ct);
-
+                ct.ThrowIfCancellationRequested();
                 if (stop)
+                    return;
+
+                var writable = await _ioInterop.WaitForWriteAsync(this, WaitToken()).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (!writable)
                     return;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(ct);
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            // Disposal cancels pending writers, but is not caller cancellation.
+        }
         catch (ObjectDisposedException) when (_disposed)
         {
-            // _lifetimeCancellation was already disposed during teardown.
+            // Disposal finished before we could get the lifetime token.
         }
         finally
         {
             linked?.Dispose();
+            if (entered)
+                _writeLock.Release();
+        }
+    }
+
+    private bool TryWriteAvailable(ReadOnlySpan<byte> data, ref int offset, CancellationToken ct)
+    {
+        if (!TryAcquireMasterFd(out var fd))
+            return true;
+
+        try
+        {
+            while (offset < data.Length && !_disposed && !ct.IsCancellationRequested)
+            {
+                var written = _ioInterop.Write(fd, data[offset..], out var error);
+                if (written < 0)
+                {
+                    if (error == 4) // EINTR
+                        continue;
+                    return !IsWouldBlock(error);
+                }
+
+                if (written == 0)
+                    return true;
+
+                offset += (int)written;
+            }
+            return true;
+        }
+        finally
+        {
+            ReleaseMasterFd();
         }
     }
 
@@ -472,11 +482,6 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
             UnixPtyPoller.Shared.Wake();
     }
     
-    private static bool IsChildRunning(int pid)
-    {
-        return pid > 0 && KillProcess(pid, 0) == 0;
-    }
-    
     public async Task<int> WaitForExitAsync(CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
@@ -485,13 +490,21 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         if (TryPollExitNonBlocking() || _exitTcs.Task.IsCompleted)
             return await _exitTcs.Task.ConfigureAwait(false);
 
+        if (TryUsePoller())
+            UnixPtyPoller.Shared.RegisterExitWatcher(this);
+        return await _exitTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    internal bool TryUsePoller()
+    {
         lock (_lifecycleLock)
         {
-            _pollerUsed = true;
-        }
+            if (_disposed)
+                return false;
 
-        UnixPtyPoller.Shared.RegisterExitWatcher(this);
-        return await _exitTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+            _pollerUsed = true;
+            return true;
+        }
     }
 
     internal bool TryPollExitNonBlocking()
@@ -565,10 +578,11 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
                 pollerUsed = _pollerUsed;
             }
 
-            // Wait for any in-flight non-blocking fast-path read to exit before checking
+            // Complete a waiting read, and wait for any read in flight to exit before checking
             // _pollerUsed again or closing masterFd.
             lock (_readLock)
             {
+                EndOutput();
                 pollerUsed = pollerUsed || _pollerUsed;
             }
 
@@ -609,24 +623,8 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_wait", SetLastError = true)]
     private static partial int pty_wait(int pid, int timeoutMs, out int status);
 
-    private const short POLLIN = 0x0001;
-    private const short POLLOUT = 0x0004;
-    private const short POLLERR = 0x0008;
-    private const short POLLHUP = 0x0010;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PollFd
-    {
-        public int fd;
-        public short events;
-        public short revents;
-    }
-
-    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
-    private static partial int poll(ref PollFd fds, nuint nfds, int timeoutMs);
-
     [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
-    private static partial nint read(int fd, byte[] buf, nuint count);
+    private static partial nint read(int fd, ref byte buf, nuint count);
 
     [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
     private static partial int KillProcess(int pid, int sig);

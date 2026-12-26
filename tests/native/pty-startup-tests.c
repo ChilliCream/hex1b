@@ -256,6 +256,7 @@ static void success_case(int shell, const char* cwd, const char* expected_cwd, i
     CHECK(begin(shell, target, cwd, env, &master, &pid, &startup, &stage) == 0);
     CHECK(master > 2 && startup > 2 && pid > 0);
     CHECK(fcntl(master, F_GETFD) & FD_CLOEXEC);
+    CHECK(fcntl(master, F_GETFL) & O_NONBLOCK);
     CHECK(fcntl(startup, F_GETFD) & FD_CLOEXEC);
     CHECK(complete(startup, &state, &stage) == 0 && state.ready == 1);
     close(startup);
@@ -266,6 +267,7 @@ static void success_case(int shell, const char* cwd, const char* expected_cwd, i
         CHECK(poll(&fd, 1, 5000) > 0);
         ssize_t count = read(master, output + used, sizeof(output) - used - 1);
         if (count == 0 || (count < 0 && errno == EIO)) break;
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         CHECK(count > 0);
         used += (size_t)count;
         CHECK(used < sizeof(output) - 1);
