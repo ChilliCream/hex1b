@@ -162,12 +162,10 @@ public sealed partial class Hex1bTerminal
             InsertCharacters(graphemeWidth, impacts, printing: true);
         MoveTextAnchorsForWrap(textWrapRowId, textWrapColumn, _cursorY);
 
-        if (_cursorX > 0 && _screenBuffer[_cursorY, _cursorX].Character == "")
-        {
-            var leadingCell = _screenBuffer[_cursorY, _cursorX - 1];
-            if (leadingCell.Character.Length > 0 && leadingCell.Character != " ")
-                SetCell(_cursorY, _cursorX - 1, TerminalCell.Empty, impacts);
-        }
+        ref readonly var currentCell = ref _screenBuffer[_cursorY, _cursorX];
+        if (_cursorX > 0 && currentCell.Character == "" &&
+            IsGraphemeContinuation(in _screenBuffer[_cursorY, _cursorX - 1], in currentCell))
+            SetCell(_cursorY, _cursorX - 1, TerminalCell.Empty, impacts);
         var endColumn = _cursorX + graphemeWidth;
         if (graphemeWidth > 0 && endColumn <= rightMargin)
         {

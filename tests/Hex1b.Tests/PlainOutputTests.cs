@@ -4,6 +4,8 @@ using System.Text;
 using System.Threading.Channels;
 using Hex1b.Automation;
 using Hex1b.Diagnostics;
+using Hex1b.Sixel;
+using Hex1b.Theming;
 using Hex1b.Tokens;
 
 namespace Hex1b.Tests;
@@ -115,6 +117,105 @@ public class PlainOutputTests
         using var after = observed.Terminal.CreateSnapshot();
         Assert.AreEqual(expected[..1], after.GetCell(14, 3).Character);
         Assert.AreEqual(expected[1..], after.GetCell(15, 3).Character);
+    }
+
+    [TestMethod]
+    [DataRow("a", 256, "", "x", " ", DisplayName = "exact chunk boundary")]
+    [DataRow("a", 257, "", "x", "x", DisplayName = "256-byte split")]
+    [DataRow("\u00e9", 300, "", "x", "x", DisplayName = "non-ASCII narrow head")]
+    [DataRow("a", 255, "\u00e9", "\u00e9", " ", DisplayName = "per-cell overwrite of the orphan")]
+    public async Task Output_OverOrphanedContinuationFromMarginScroll_KeepsPrecedingText(
+        string narrow, int asciiLength, string suffix, string replacement, string following)
+    {
+        await using var observed = new ObservedTerminal(width: 80, height: 5);
+        var setup = $"\x1b[4;15H{narrow}\x1b[5;15H\u754c\x1b[4;5r\x1b[?69h\x1b[16;80s\x1b[1S\x1b[?69l\x1b[r\x1b[H";
+        await observed.WriteAsync(Encoding.UTF8.GetBytes(setup));
+        using (var before = observed.Terminal.CreateSnapshot())
+        {
+            Assert.AreEqual(narrow, before.GetCell(14, 3).Character);
+            Assert.AreEqual("", before.GetCell(15, 3).Character);
+        }
+
+        await observed.WriteAsync(Encoding.UTF8.GetBytes(new string('x', asciiLength) + suffix));
+
+        using var after = observed.Terminal.CreateSnapshot();
+        Assert.AreEqual("x", after.GetCell(13, 3).Character);
+        Assert.AreEqual("x", after.GetCell(14, 3).Character);
+        Assert.AreEqual(replacement, after.GetCell(15, 3).Character);
+        Assert.AreEqual(following, after.GetCell(16, 3).Character);
+    }
+
+    [TestMethod]
+    [DataRow(256)]
+    [DataRow(257)]
+    public async Task Output_OverDeletedSixelAtChunkBoundary_KeepsPrecedingText(int length)
+    {
+        await using var observed = new ObservedTerminal(width: 80, height: 6);
+        observed.Terminal.SetSixelCellMetrics(new SixelCellMetrics(
+            1, 6, SixelCellMetricsSource.Direct, SixelCellMetricsReliability.Authoritative));
+        await observed.WriteAsync("\x1b[48;2;0;0;255m\x1b[4;15H\x1bPq#1;2;100;0;0#1!3~\x1b\\"u8.ToArray());
+        Assert.IsNotNull(observed.Terminal.GetSixelDataAt(14, 4));
+        await observed.WriteAsync("\x1b[0m\x1b[4;1H\x1b[M\x1b[H"u8.ToArray());
+        Assert.AreEqual(0, observed.Terminal.SixelPlacementCount);
+        using (var before = observed.Terminal.CreateSnapshot())
+        {
+            Assert.AreEqual("", before.GetCell(14, 3).Character);
+            Assert.AreEqual("", before.GetCell(15, 3).Character);
+        }
+
+        await observed.WriteAsync(Encoding.ASCII.GetBytes(new string('x', length)));
+
+        using var after = observed.Terminal.CreateSnapshot();
+        Assert.AreEqual("x", after.GetCell(13, 3).Character);
+        Assert.AreEqual("x", after.GetCell(14, 3).Character);
+        Assert.AreEqual("x", after.GetCell(15, 3).Character);
+        var next = after.GetCell(16, 3);
+        Assert.AreEqual(length == 256 ? "" : "x", next.Character);
+        if (length == 256)
+            Assert.AreEqual(Hex1bColor.FromRgb(0, 0, 255), next.Background);
+    }
+
+    [TestMethod]
+    [DataRow(true, "X", 2, "X", DisplayName = "plain output, active placement")]
+    [DataRow(true, "\u00e9", 2, "\u00e9", DisplayName = "per-cell printing, active placement")]
+    [DataRow(true, "\x1b[2b", 1, "X", DisplayName = "REP, active placement")]
+    [DataRow(false, "X", 2, "X", DisplayName = "plain output, deleted placement")]
+    [DataRow(false, "\u00e9", 2, "\u00e9", DisplayName = "per-cell printing, deleted placement")]
+    [DataRow(false, "\x1b[2b", 1, "X", DisplayName = "REP, deleted placement")]
+    public async Task Output_BeforeSixelThatCutAdjustedWidthGrapheme_PreservesAdjacentCell(
+        bool active, string output, int startColumn, string expected)
+    {
+        await using var observed = new ObservedTerminal(width: 80, height: 5);
+        observed.Terminal.SetSixelCellMetrics(new SixelCellMetrics(
+            1, 6, SixelCellMetricsSource.Direct, SixelCellMetricsReliability.Authoritative));
+        // The graphic covers the tail in column 3 and the other head in column 5.
+        await observed.WriteAsync("\x1b[2;2H\u0E01\u0E33\x1b[2;5H\u0E01\u0E33\x1b[4;1HX"u8.ToArray());
+        using (var text = observed.Terminal.CreateSnapshot())
+        {
+            Assert.AreEqual("", text.GetCell(2, 1).Character);
+            Assert.AreEqual("", text.GetCell(5, 1).Character);
+        }
+        await observed.WriteAsync("\x1b[48;2;0;0;255m\x1b[1;3H\x1bPq#1;2;100;0;0#1!3~\x1b\\"u8.ToArray());
+        Assert.IsNotNull(observed.Terminal.GetSixelDataAt(2, 1));
+        if (!active)
+            await observed.WriteAsync("\x1b[1;1H\x1b[M"u8.ToArray());
+        var row = active ? 2 : 1;
+        await observed.WriteAsync(Encoding.ASCII.GetBytes($"\x1b[0m\x1b[{row};{startColumn}H"));
+        Assert.AreEqual(active ? 1 : 0, observed.Terminal.SixelPlacementCount);
+        using (var before = observed.Terminal.CreateSnapshot())
+        {
+            Assert.AreEqual("", before.GetCell(2, row - 1).Character);
+            Assert.AreEqual(Hex1bColor.FromRgb(0, 0, 255), before.GetCell(2, row - 1).Background);
+        }
+
+        await observed.WriteAsync(Encoding.UTF8.GetBytes(output));
+
+        using var after = observed.Terminal.CreateSnapshot();
+        Assert.AreEqual(expected, after.GetCell(1, row - 1).Character);
+        Assert.AreEqual("", after.GetCell(2, row - 1).Character);
+        Assert.AreEqual(Hex1bColor.FromRgb(0, 0, 255), after.GetCell(2, row - 1).Background);
+        Assert.AreEqual(active, observed.Terminal.GetSixelDataAt(2, row - 1) is not null);
+        Assert.AreEqual(" ", after.GetCell(5, row - 1).Character);
     }
 
     [TestMethod]

@@ -6406,12 +6406,11 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
             var logicalLast = (int)Math.Min(lastColumn / columnScale, LineWidth(y) - 1);
             if (logicalLast < logicalFirst)
                 continue;
-            if (logicalFirst > 0 && _screenBuffer[y, logicalFirst].Character == "" &&
-                DisplayWidth.GetGraphemeWidth(_screenBuffer[y, logicalFirst - 1].Character) > 1)
+            if (logicalFirst > 0 &&
+                IsGraphemeContinuation(in _screenBuffer[y, logicalFirst - 1], in _screenBuffer[y, logicalFirst]))
                 SetCell(y, logicalFirst - 1, TerminalCell.Empty, impacts, damageSixel: false);
-            if (logicalLast >= logicalFirst && logicalLast + 1 < LineWidth(y) &&
-                DisplayWidth.GetGraphemeWidth(_screenBuffer[y, logicalLast].Character) > 1 &&
-                _screenBuffer[y, logicalLast + 1].Character == "")
+            if (logicalLast + 1 < LineWidth(y) &&
+                IsGraphemeContinuation(in _screenBuffer[y, logicalLast], in _screenBuffer[y, logicalLast + 1]))
                 SetCell(y, logicalLast + 1, TerminalCell.Empty, impacts, damageSixel: false);
             for (var x = logicalFirst; x <= logicalLast; x++)
             {
