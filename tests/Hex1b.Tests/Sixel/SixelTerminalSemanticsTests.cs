@@ -144,6 +144,47 @@ public class SixelTerminalSemanticsTests
     }
 
     [TestMethod]
+    [DataRow(false, "X", DisplayName = "ASCII overwrite, active placement")]
+    [DataRow(false, "\u00e9", DisplayName = "per-cell overwrite, active placement")]
+    [DataRow(true, "X", DisplayName = "bulk overwrite, deleted placement")]
+    [DataRow(true, "\u00e9", DisplayName = "per-cell overwrite, deleted placement")]
+    [DataRow(false, null, DisplayName = "Sixel redraw, active placement")]
+    [DataRow(true, null, DisplayName = "Sixel redraw, deleted placement")]
+    public void Repeat_BeforeSixel_KeepsTextAndSixelIndependent(bool deletePlacement, string? replacement)
+    {
+        const string grapheme = "\u0E01\u0E33";
+        const string graphic = "\x1b[48;2;0;0;255m\x1b[1;5H\x1bPq#1;2;100;0;0#1!3~-!3~\x1b\\\x1b[0m";
+        const int textColumn = 3;
+        const int sixelColumn = 4;
+        var blue = Hex1bColor.FromRgb(0, 0, 255);
+        using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(new Hex1bAppWorkloadAdapter())
+            .WithHeadless().WithDimensions(20, 6).Build();
+        terminal.SetSixelCellMetrics(PixelCellMetrics());
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize(graphic + "\x1b[2;2H" + grapheme + "\x1b[b"));
+        if (deletePlacement)
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[1;1H\x1b[M"));
+        var row = deletePlacement ? 0 : 1;
+        using (var before = terminal.CreateSnapshot())
+        {
+            // REP stores this cluster in one cell, immediately before the Sixel placeholder.
+            Assert.AreEqual(grapheme, before.GetCell(textColumn, row).Character);
+            Assert.AreEqual("", before.GetCell(sixelColumn, row).Character);
+            Assert.AreEqual(blue, before.GetCell(sixelColumn, row).Background);
+            Assert.AreNotEqual(before.GetCell(textColumn, row).Sequence, before.GetCell(sixelColumn, row).Sequence);
+            Assert.AreEqual(!deletePlacement, terminal.GetSixelDataAt(sixelColumn, row) is not null);
+        }
+
+        var output = replacement is null ? graphic : $"\x1b[{row + 1};4H{replacement}";
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize(output));
+
+        using var after = terminal.CreateSnapshot();
+        Assert.AreEqual(replacement ?? grapheme, after.GetCell(textColumn, row).Character);
+        Assert.AreEqual(replacement is null && deletePlacement ? " " : "", after.GetCell(sixelColumn, row).Character);
+        Assert.AreEqual(blue, after.GetCell(sixelColumn, row).Background);
+        Assert.AreEqual(replacement is null || !deletePlacement, terminal.GetSixelDataAt(sixelColumn, row) is not null);
+    }
+
+    [TestMethod]
     public async Task EraseDisplay_ClearsOverlappingGraphic()
     {
         await using var terminal = SixelTestTerminal.Create();

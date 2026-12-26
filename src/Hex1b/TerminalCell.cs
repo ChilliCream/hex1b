@@ -35,6 +35,9 @@ public readonly record struct TerminalCell(
     // A wide glyph wrapped before this cell; the blank is geometry, not text.
     internal bool IsWideWrapPadding { get; init; }
 
+    // Set on both the head and continuations of a grapheme actually written to multiple cells.
+    internal bool IsPartOfWideGrapheme { get; init; }
+
     /// <summary>An empty cell with default attributes.</summary>
     public static readonly TerminalCell Empty = new(" ", null, null, CellAttributes.None, 0, default);
 

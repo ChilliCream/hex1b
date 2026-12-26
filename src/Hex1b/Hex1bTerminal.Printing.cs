@@ -66,10 +66,9 @@ public sealed partial class Hex1bTerminal
     }
 
     // A margin scroll can leave a wide head beside a continuation from a different write.
-    private bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
-        next.Character == "" && head.Character is not (null or "" or " ") &&
-        (head.Sequence == next.Sequence ||
-            AdjustGraphemeWidth(head.Character, DisplayWidth.GetGraphemeWidth(head.Character)) > 1);
+    private static bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
+        next.IsPartOfWideGrapheme && next.Character == "" &&
+        head.IsPartOfWideGrapheme && head.Character != "";
 
     private int PrintRightMargin(int row, int column) =>
         _declrmm && column >= _marginLeft && column <= _marginRight
@@ -140,6 +139,7 @@ public sealed partial class Hex1bTerminal
                 SetCell(_cursorY, rightMargin, spacer with
                 {
                     Character = " ",
+                    IsPartOfWideGrapheme = false,
                     IsWideWrapPadding = true,
                     TrackedHyperlink = hyperlink,
                     Attributes = spacer.Attributes | CellAttributes.SoftWrap
@@ -185,7 +185,10 @@ public sealed partial class Hex1bTerminal
             source.HasValue ? source.Value.Background : _currentBackground,
             attributes, sequence, writtenAt, hyperlink,
             source.HasValue ? source.Value.UnderlineColor : _currentUnderlineColor,
-            source.HasValue ? source.Value.UnderlineStyle : _currentUnderlineStyle);
+            source.HasValue ? source.Value.UnderlineStyle : _currentUnderlineStyle)
+        {
+            IsPartOfWideGrapheme = graphemeWidth > 1
+        };
         SetCell(_cursorY, _cursorX, cell, impacts);
 
         _lastPrintedCell = cell;
