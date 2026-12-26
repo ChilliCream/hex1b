@@ -213,10 +213,11 @@ async function receiveFrame(buffer: ArrayBuffer): Promise<void> {
       postStatus(`Revision mismatch (local ${localRevision}, base ${next.baseRevision}); requesting a full frame`);
       return;
     }
+    // No blink presentation may reference textures while this resource transaction is in progress.
+    // A draw resolves only after the GPU completed it, and none starts while a frame is processed.
+    // Another GPU wait here would delay every frame, because even an idle GPU reports completion late.
     await renderPromise;
     if (failed || stopped) return;
-    // No blink presentation may reference textures while this resource transaction is in progress.
-    await renderer.idle();
     await renderer.updateImages(frame.images, next.retainedImages);
     if (failed || stopped) return;
     const preparationStart = performance.now();
@@ -239,6 +240,9 @@ async function receiveFrame(buffer: ArrayBuffer): Promise<void> {
     if (history === undefined) {
       // Acknowledge an inventory fragment, but expose/draw only the completed snapshot.
       needsRender = false;
+      // No draw follows, so wait here for the uploads. Else the GPU does not pace the server.
+      await renderer.idle();
+      if (failed || stopped) return;
       frameInFlight = false;
       send({ type: "ack", revision: next.revision });
       return;
