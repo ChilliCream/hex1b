@@ -51,17 +51,17 @@ public class TerminalScrollHistoryTests
             {
                 if (resized)
                     return;
+                Assert.AreEqual((1, 1), (args.Terminal.CommandMarks.Count, args.Terminal.TextAnchorCount));
                 resized = true;
                 args.Terminal.Resize(8, 3);
             }).Build();
 
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\aold\r\none"));
-        Assert.AreEqual((1, 1), (terminal.CommandMarks.Count, terminal.TextAnchorCount));
-
-        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\r\ntwo"));
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\aold\r\none\r\ntwo"));
         terminal.ApplyTokens(AnsiTokenizer.Tokenize("\r\n3\r\n4\r\n5\r\n6"));
 
+        using var snapshot = terminal.CreateSnapshot(scrollbackLines: 1);
         Assert.IsTrue(resized);
+        Assert.IsFalse(snapshot.ContainsText("old"));
         Assert.AreEqual((0, 0), (terminal.CommandMarks.Count, terminal.TextAnchorCount));
     }
 
