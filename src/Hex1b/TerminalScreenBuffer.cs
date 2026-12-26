@@ -147,17 +147,56 @@ internal sealed class TerminalScreenBuffer
         from.CopyTo(to);
     }
 
-    // A saved screen is an independent owner, unlike a borrowed cell export.
-    public TerminalScreenBuffer Clone()
+    /// <summary>
+    /// Overwrites the cells of a row from <paramref name="left"/> to <paramref name="right"/>, both included.
+    /// Cells after the written ones are skipped when they equal <paramref name="cell"/> already.
+    /// </summary>
+    public void FillCells(int row, int left, int right, TerminalCell cell)
     {
-        var copy = new TerminalScreenBuffer(Width, Height);
-        Array.Copy(_renditions, copy._renditions, Height);
-        CopyCellsTo(copy._cells);
-        // Row also marks the copied cells as written.
-        for (var row = 0; row < Height; row++)
-            foreach (ref readonly var cell in copy.Row(row))
-                cell.TrackedHyperlink?.AddRef();
-        return copy;
+        var stored = _rowMap[row];
+        var written = _written[stored];
+        // Comparing two backgrounds can take longer than writing the cells.
+        var isBlank = cell.Background is null && _blanks[stored] == cell;
+        var end = isBlank ? Math.Min(right + 1, written) : right + 1;
+        if (left < end)
+        {
+            var cells = Row(row, end)[left..];
+            foreach (ref readonly var old in cells)
+                old.TrackedHyperlink?.Release();
+            cells.Fill(cell);
+        }
+        if (isBlank)
+        {
+            if (right + 1 >= written)
+                _written[stored] = Math.Min(written, left);
+        }
+        else if (left == 0 && right == Width - 1 && cell.Character == " ")
+        {
+            _blanks[stored] = cell;
+            _written[stored] = 0;
+        }
+    }
+
+    /// <summary>
+    /// Moves the cells of a row between <paramref name="left"/> and <paramref name="end"/> by
+    /// <paramref name="count"/> columns. Cells that leave the range are lost, the gap is filled with
+    /// <paramref name="blank"/>.
+    /// </summary>
+    public void ShiftCells(int row, int left, int end, int count, bool toRight, TerminalCell blank)
+    {
+        var cells = Row(row, end)[left..];
+        foreach (ref readonly var lost in toRight ? cells[^count..] : cells[..count])
+            lost.TrackedHyperlink?.Release();
+        if (toRight)
+        {
+            cells[..^count].CopyTo(cells[count..]);
+            cells[..count].Fill(blank);
+        }
+        else
+        {
+            cells[count..].CopyTo(cells);
+            cells[^count..].Fill(blank);
+        }
     }
 
     public void ReleaseHyperlinks()

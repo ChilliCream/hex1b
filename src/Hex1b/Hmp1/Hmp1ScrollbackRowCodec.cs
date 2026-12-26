@@ -7,6 +7,8 @@ namespace Hex1b;
 internal static class Hmp1ScrollbackRowCodec
 {
     private const int MaxWidth = 16_384;
+    private const byte WideWrapPadding = 1 << 0;
+    private const byte PartOfWideGrapheme = 1 << 1;
     private const CellAttributes AllowedAttributes = CellAttributes.Bold | CellAttributes.Dim |
         CellAttributes.Italic | CellAttributes.Underline | CellAttributes.Blink | CellAttributes.Reverse |
         CellAttributes.Hidden | CellAttributes.Strikethrough | CellAttributes.Overline |
@@ -29,7 +31,8 @@ internal static class Hmp1ScrollbackRowCodec
         {
             WriteString(writer, cell.Character);
             writer.Write((ushort)cell.Attributes);
-            writer.Write((byte)(cell.IsWideWrapPadding ? 1 : 0));
+            writer.Write((byte)((cell.IsWideWrapPadding ? WideWrapPadding : 0) |
+                (cell.IsPartOfWideGrapheme ? PartOfWideGrapheme : 0)));
             WriteColor(writer, cell.Foreground);
             WriteColor(writer, cell.Background);
             WriteColor(writer, cell.UnderlineColor);
@@ -66,19 +69,20 @@ internal static class Hmp1ScrollbackRowCodec
             {
                 var text = ReadString(reader);
                 var attributes = (CellAttributes)reader.ReadUInt16();
-                var padding = reader.ReadByte();
+                var geometry = reader.ReadByte();
                 var foreground = ReadColor(reader);
                 var background = ReadColor(reader);
                 var underlineColor = ReadColor(reader);
                 var underline = (UnderlineStyle)reader.ReadByte();
                 var hyperlink = reader.ReadByte();
-                if ((attributes & ~AllowedAttributes) != 0 || padding > 1 ||
+                if ((attributes & ~AllowedAttributes) != 0 || (geometry & ~(WideWrapPadding | PartOfWideGrapheme)) != 0 ||
                     underline > UnderlineStyle.Dashed || hyperlink > 1)
                     throw new InvalidDataException("Invalid scrollback cell attributes.");
                 cells[i] = new(text, foreground, background, attributes,
                     UnderlineColor: underlineColor, UnderlineStyle: underline)
                 {
-                    IsWideWrapPadding = padding != 0
+                    IsWideWrapPadding = (geometry & WideWrapPadding) != 0,
+                    IsPartOfWideGrapheme = (geometry & PartOfWideGrapheme) != 0
                 };
                 if (hyperlink != 0)
                     links.Add(i, (ReadString(reader), ReadString(reader)));
