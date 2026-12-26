@@ -134,8 +134,9 @@ fail the view rather than dropping deltas or accumulating frames.
 before invoking the next send, preserving completion order as well as invocation
 order. Resolve after the underlying channel accepts the control in order, not
 after a response frame. Throw/reject to report failure. Queued controls are bounded
-to 256 messages / 1 MiB (including the active send); overflow fails the view. The
-WebSocket adapter additionally caps the browser's outgoing buffer at 1 MiB.
+to 256 messages, and no further control is accepted while more than 8 MiB wait
+(including the active send); overflow fails the view. The WebSocket adapter applies
+the same 8 MiB to the browser's outgoing buffer.
 Adapters must keep their own native/channel buffering bounded too.
 
 **Lifetime:** `signal` aborts on disposal, timeout, failed attachment, fatal error,
@@ -449,7 +450,7 @@ does not claim universal or individually verified bundler support.
 | `linkDetectionWorkerUrl` | Optional detection module-worker entry (`string \| URL`), parallel to `workerUrl`. |
 | `links` | Opt-in per-view text detection and OSC 8 interaction policy; `false` disables all local links. |
 | `onLinkDetectionError` | Feature-local detection diagnostics; also reported through `onStatus`. |
-| `scale` | GPU backing scale `0.5`–`3`, or `"auto"` (default, bounded device pixel ratio). |
+| `scale` | Upper limit of the GPU backing scale, `0.5`–`3`. `"auto"` (default) follows the mounted size up to `3`. |
 | `renderer` | `"auto"` (prefer WebGPU), `"webgpu"`, or `"webgl2"`; selected once per mount. |
 | `font` | One family and optional downloadable font faces; see below. |
 | `sizing` | `{ mode: "auto", fontSize?: number }` or `{ mode: "fixed", columns, rows, fontSize?: number }`. |
@@ -466,9 +467,9 @@ does not claim universal or individually verified bundler support.
 | `inputBindings`, `onInput`, `actions` | Per-view input policy and custom actions. |
 | `onSelectionUI` | Synchronous, cancelable UI notification hook. |
 
-Font size is an integer from 8–32, defaulting to 16. Import `MIN_FONT_SIZE` and
+Font size is an integer from 8–48, defaulting to 16. Import `MIN_FONT_SIZE` and
 `MAX_FONT_SIZE` from `@hex1b/web-terminal` for sizing controls. Requested fixed grids allow
-1–300 columns and 1–100 rows, matching `Hex1bTerminal`'s minimum of one cell
+1–1024 columns and 1–256 rows, matching `Hex1bTerminal`'s minimum of one cell
 in each dimension. Automatic sizing uses the same bounds. The producer still owns actual grid geometry.
 `resize()`, `setSizing()`, and automatic resize requests require primary
 ownership. `requestPrimary()` explicitly requests ownership; inspect `peer` or
@@ -1412,6 +1413,8 @@ handlers validate their own data. Built-in action names cannot be overridden.
 
 You can also call `scrollLines()`, `scrollToLive()`, `clearSelection()`,
 `copySelection({ clear: true })`, `paste(text)`, or `pasteClipboard()` directly.
+Set `copyOnSelect: true` to copy each finished mouse selection. Plain clicks and
+find matches do not copy, and the selection stays visible.
 Copy uses authoritative producer selection text, not rendered cells. Clipboard
 actions reject if selection/input/focus changes before their asynchronous work
 can be applied safely. Errors are surfaced rather than silently reported as
@@ -1556,12 +1559,13 @@ built-ins and custom rules:
 | `"viewport"` | Displayed text with soft wraps joined and hard breaks retained as `\n`. |
 
 An optional synchronous `resolve(match)` returns `null` to reject a match, or
-`{ target, action?, data? }` to transform its destination, override the action,
-and attach local data. Without a resolver, `target` is the recognized text.
+`{ target, length?, action?, data? }` to transform its destination, shorten the
+link, override the action, and attach local data. Without a resolver, `target` is the recognized text.
 `match` exposes matched `text`, UTF-16 `index`, `captures` (excluding the full
 match), named `groups`, and `chunk: { text, mode, start, end }`. Boundary values
 are `"complete"`, `"clipped"`, or `"unknown"`. The full regex match determines
-the highlight; a resolver cannot replace its range. Regexes scan all matches,
+the highlight, unless the resolver returns a `length`: then only that many UTF-16
+units from the start of the match belong to the link. Regexes scan all matches,
 with or without `g`, without changing the caller's `lastIndex`; sticky `y` is
 unsupported. Empty matches have no clickable cells.
 
@@ -1632,8 +1636,8 @@ payload size, not exact JavaScript heap bytes.
 The cell budget does not override the chunk budget: oversized logical-line or
 viewport chunks are rejected, not split into apparently complete targets.
 
-The first displayed row's start is treated as unknown, as are full right
-edges. A visible delimiter is required when a candidate would otherwise
+The first displayed row's start is unknown unless the server reports whether the
+row above wraps into it. Full right edges are always unknown. A visible delimiter is required when a candidate would otherwise
 depend on an uncertain edge. Budget diagnostics remain feature-local; a regex
 timeout disables its rule until `setLinks` reconfigures detection.
 

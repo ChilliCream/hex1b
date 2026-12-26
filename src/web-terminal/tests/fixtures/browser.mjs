@@ -129,6 +129,7 @@ export function browser(t, overrides = {}) {
     HTMLTextAreaElement: Element, HTMLButtonElement: Element, HTMLSpanElement: Element,
     ResizeObserver: class { observe() {} disconnect() {} },
     OffscreenCanvas: class {},
+    CSSStyleSheet: class { replaceSync(text) { this.text = text; } },
     Worker: class extends WorkerBridge {
       constructor(url) { super(url); workers.push(this); }
     },

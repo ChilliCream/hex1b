@@ -15,7 +15,8 @@ test("Input size preflight counts UTF-8 and JSON escaping, accepting exactly the
   const exact = { type: "paste", text: "a".repeat(LIMITS.commandBytes - overhead) };
   assert.doesNotThrow(() => assertCommandSize(exact));
   assert.throws(() => assertCommandSize({ ...exact, text: exact.text + "a" }), RangeError);
-  for (const text of ["\u754c".repeat(22000), "\n".repeat(33000), "\u0000".repeat(11000)]) {
+  const half = LIMITS.commandBytes / 2;
+  for (const text of ["\u754c".repeat(half), "\n".repeat(half), "\u0000".repeat(half / 2)]) {
     assert.ok(text.length < LIMITS.commandBytes);
     assert.throws(() => assertCommandSize({ type: "paste", text }), RangeError);
   }

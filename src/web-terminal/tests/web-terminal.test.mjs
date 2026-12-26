@@ -15,20 +15,20 @@ test("Sizing defaults to Auto at the original 16px cell scale", () => {
 
 test("Sizing validates mode, font limits, and fixed grid bounds", () => {
   for (const sizing of [null, {}, { mode: "zoom" }, { mode: "auto", fontSize: 7 },
-    { mode: "auto", fontSize: 33 }, { mode: "auto", fontSize: 12.5 },
-    ...[0, -1, 1.5, NaN, Infinity, 301].map(columns => ({ mode: "fixed", columns, rows: 24 })),
-    ...[0, -1, 1.5, NaN, Infinity, 101].map(rows => ({ mode: "fixed", columns: 80, rows }))]) {
+    { mode: "auto", fontSize: 49 }, { mode: "auto", fontSize: 12.5 },
+    ...[0, -1, 1.5, NaN, Infinity, 1025].map(columns => ({ mode: "fixed", columns, rows: 24 })),
+    ...[0, -1, 1.5, NaN, Infinity, 257].map(rows => ({ mode: "fixed", columns: 80, rows }))]) {
     assert.throws(() => normalizeSizing(sizing));
   }
   assert.equal(normalizeSizing({ mode: "auto", fontSize: 8 }).fontSize, 8);
-  assert.equal(normalizeSizing({ mode: "auto", fontSize: 32 }).fontSize, 32);
+  assert.equal(normalizeSizing({ mode: "auto", fontSize: 48 }).fontSize, 48);
 });
 
 test("Fixed sizing accepts positive grids below the old minimums", () => {
-  for (const [columns, rows] of [[1, 1], [1, 24], [80, 1], [19, 9], [300, 100]]) {
+  for (const [columns, rows] of [[1, 1], [1, 24], [80, 1], [19, 9], [1024, 256]]) {
     const sizing = normalizeSizing({ mode: "fixed", columns, rows });
     assert.deepEqual(sizing, { mode: "fixed", fontSize: 16, columns, rows });
-    assert.deepEqual(requestedGrid({ width: 0, height: 0 }, cellGeometry, sizing), { columns, rows });
+    assert.deepEqual(requestedGrid({ width: 0, height: 0 }, cellGeometry, sizing, 1), { columns, rows });
   }
 });
 
@@ -36,26 +36,26 @@ const cellGeometry = { columns: 80, rows: 24, cellWidth: 10, cellHeight: 20 };
 
 test("Smaller Auto text fits more cells into the same container", () => {
   const size = { width: 800, height: 480 };
-  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing()), { columns: 80, rows: 24 });
-  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing({ mode: "auto", fontSize: 12 })), { columns: 106, rows: 32 });
-  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing({ mode: "auto", fontSize: 8 })), { columns: 160, rows: 48 });
-  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing({ mode: "auto", fontSize: 32 })), { columns: 40, rows: 12 });
+  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing(), 1), { columns: 80, rows: 24 });
+  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing({ mode: "auto", fontSize: 12 }), 1), { columns: 100, rows: 32 });
+  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing({ mode: "auto", fontSize: 8 }), 1), { columns: 160, rows: 48 });
+  assert.deepEqual(requestedGrid(size, cellGeometry, normalizeSizing({ mode: "auto", fontSize: 32 }), 1), { columns: 40, rows: 12 });
 });
 
 test("Auto sizing retains local grid bounds and ignores hidden containers", () => {
-  assert.deepEqual(requestedGrid({ width: 1, height: 1 }, cellGeometry, normalizeSizing()), { columns: 1, rows: 1 });
-  assert.deepEqual(requestedGrid({ width: 190, height: 180 }, cellGeometry, normalizeSizing()), { columns: 19, rows: 9 });
-  assert.deepEqual(requestedGrid({ width: 800, height: 20 }, cellGeometry, normalizeSizing()), { columns: 80, rows: 1 });
-  assert.deepEqual(requestedGrid({ width: 10, height: 480 }, cellGeometry, normalizeSizing()), { columns: 1, rows: 24 });
-  assert.deepEqual(requestedGrid({ width: 10000, height: 10000 }, cellGeometry, normalizeSizing()), { columns: 300, rows: 100 });
-  assert.equal(requestedGrid({ width: 0, height: 480 }, cellGeometry, normalizeSizing()), null);
-  assert.equal(requestedGrid({ width: 800, height: 0 }, cellGeometry, normalizeSizing()), null);
+  assert.deepEqual(requestedGrid({ width: 1, height: 1 }, cellGeometry, normalizeSizing(), 1), { columns: 1, rows: 1 });
+  assert.deepEqual(requestedGrid({ width: 190, height: 180 }, cellGeometry, normalizeSizing(), 1), { columns: 19, rows: 9 });
+  assert.deepEqual(requestedGrid({ width: 800, height: 20 }, cellGeometry, normalizeSizing(), 1), { columns: 80, rows: 1 });
+  assert.deepEqual(requestedGrid({ width: 10, height: 480 }, cellGeometry, normalizeSizing(), 1), { columns: 1, rows: 24 });
+  assert.deepEqual(requestedGrid({ width: 10000, height: 10000 }, cellGeometry, normalizeSizing(), 1), { columns: 1000, rows: 256 });
+  assert.equal(requestedGrid({ width: 0, height: 480 }, cellGeometry, normalizeSizing(), 1), null);
+  assert.equal(requestedGrid({ width: 800, height: 0 }, cellGeometry, normalizeSizing(), 1), null);
 });
 
 test("Explicit fixed sizing does not derive dimensions from the container", () => {
   const fixed = normalizeSizing({ mode: "fixed", columns: 120, rows: 40 });
   for (const size of [{ width: 800, height: 480 }, { width: 240, height: 80 }, { width: 0, height: 0 }]) {
-    assert.deepEqual(requestedGrid(size, cellGeometry, fixed), { columns: 120, rows: 40 });
+    assert.deepEqual(requestedGrid(size, cellGeometry, fixed, 1), { columns: 120, rows: 40 });
   }
 });
 
@@ -141,7 +141,7 @@ test("Custom font sources resolve against the caller and copy descriptors", () =
   const input = { family: "Developer Font", faces: [{ url: "../fonts/custom.woff2", weight: "100 900", style: "italic" }] };
   const result = normalizeFont(input, "https://example.test/app/view");
   assert.deepEqual(result, { family: "Developer Font", faces: [
-    { url: "https://example.test/fonts/custom.woff2", weight: "100 900", style: "italic" }
+    { url: "https://example.test/fonts/custom.woff2", weight: "100 900", style: "italic", unicodeRange: "U+0-10FFFF" }
   ] });
   result.faces[0].weight = "400";
   assert.equal(input.faces[0].weight, "100 900");
@@ -231,6 +231,7 @@ function renderer(scale = 2, limit = 8192) {
   const result = Object.create(TerminalRenderer.prototype);
   Object.assign(result, {
     scale, columns: 0, rows: 0, canvas: { width: 0, height: 0 },
+    rasterScale: { x: scale, y: scale }, fontMetrics: new Map(), atlas: { width: 2048 }, resetAtlas() {},
     backend: { maxCanvasDimension2D: limit,
       resize: (width, height) => writes.push(new Float32Array([width, height, 0, 0])) }
   });
@@ -247,7 +248,7 @@ test("Primary framebuffer retains native requested resolution", () => {
   assert.deepEqual([...writes[0]], [1000, 600, 0, 0]);
 });
 
-test("Thumbnail resizing changes resolution without changing the authoritative grid or glyph raster scale", () => {
+test("Thumbnail resizing changes resolution without changing the authoritative grid", () => {
   const { result } = renderer();
   result.resize(100, 30, { width: 2000, height: 1200 });
   result.resize(100, 30, { width: 300, height: 180 });

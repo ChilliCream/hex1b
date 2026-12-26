@@ -9,7 +9,6 @@ public sealed partial class Hex1bTerminal
     private long _textGeneration = 1;
     private long _nextTextRowId;
     private long[] _textScreenRowIds = [];
-    private readonly Dictionary<long, long> _textHistoryRowIds = [];
 
     internal event Action? PresentationInvalidated;
 
@@ -32,7 +31,16 @@ public sealed partial class Hex1bTerminal
     {
         _textGeneration = checked(_textGeneration + 1);
         _textScreenRowIds = [];
-        _textHistoryRowIds.Clear();
+        // The alternate screen shows no history. The main screen finds its rows unchanged when it returns.
+        if (!_inAlternateScreen)
+            _scrollbackBuffer?.ResetTextRowIds();
+    }
+
+    private long HistoryTextRowId(PackedScrollbackRow row)
+    {
+        if (row.TextRowId == 0)
+            row.TextRowId = checked(++_nextTextRowId);
+        return row.TextRowId;
     }
 
     private void InvalidateTextRows(int first, int last)
@@ -45,13 +53,15 @@ public sealed partial class Hex1bTerminal
 
     private void AdvanceTextRowsForScroll(int left, int right)
     {
-        InvalidateTextAnchorRetention();
         EnsureTextRows();
         if (_scrollTop != 0 || _scrollBottom != _height - 1 || left != 0 || right != _width - 1)
         {
             InvalidateTextRows(_scrollTop, _scrollBottom);
             return;
         }
+        // A row that moved to history kept its anchors.
+        if (_inAlternateScreen || _scrollbackBuffer is null)
+            InvalidateTextAnchorRetention();
         Array.Copy(_textScreenRowIds, 1, _textScreenRowIds, 0, _height - 1);
         _textScreenRowIds[^1] = checked(++_nextTextRowId);
     }
@@ -61,29 +71,23 @@ public sealed partial class Hex1bTerminal
         EnsureTextRows();
         var historyCount = _inAlternateScreen ? 0 : _scrollbackBuffer?.Count ?? 0;
         return new TerminalTextBuffer(_textGeneration, _inAlternateScreen, _width, _height, historyCount,
-            row =>
-            {
-                if (row >= historyCount)
-                    return _textScreenRowIds[row - historyCount];
-                var historyId = _scrollbackBuffer!.GetEntryAt(row).RowId;
-                if (!_textHistoryRowIds.TryGetValue(historyId, out var id))
-                    _textHistoryRowIds[historyId] = id = checked(++_nextTextRowId);
-                return id;
-            },
+            row => row >= historyCount ? _textScreenRowIds[row - historyCount] :
+                HistoryTextRowId(_scrollbackBuffer!.GetEntryAt(row).Packed),
             (row, column) =>
             {
                 if (row >= historyCount)
-                    return _screenBuffer[row - historyCount, column];
-                var cells = _scrollbackBuffer!.GetEntryAt(row).Row.Cells;
-                return column < cells.Length ? cells[column] : TerminalCell.Empty;
+                    return _screenBuffer.Peek(row - historyCount, column);
+                var packed = _scrollbackBuffer!.GetEntryAt(row).Packed;
+                return column < packed.Width ? packed.CellAt(column) : TerminalCell.Empty;
             },
             row => row >= historyCount ? LineWidth(row - historyCount) :
-                Math.Max(1, _scrollbackBuffer!.GetEntryAt(row).Row.Cells.Length /
-                    (_scrollbackBuffer.GetEntryAt(row).Row.Rendition == LineRendition.SingleWidth ? 1 : 2)),
+                Math.Max(1, _scrollbackBuffer!.GetEntryAt(row).Packed.Width /
+                    (_scrollbackBuffer.GetEntryAt(row).Packed.Rendition == LineRendition.SingleWidth ? 1 : 2)),
             row => row >= historyCount ? _screenBuffer.GetRendition(row - historyCount) :
-                _scrollbackBuffer!.GetEntryAt(row).Row.Rendition,
-            row => row >= historyCount ? _screenBuffer[row - historyCount, _width - 1].IsSoftWrap :
-                _scrollbackBuffer!.GetEntryAt(row).Row.Cells[^1].IsSoftWrap);
+                _scrollbackBuffer!.GetEntryAt(row).Packed.Rendition,
+            row => row >= historyCount ? _screenBuffer.Peek(row - historyCount, _width - 1).IsSoftWrap :
+                _scrollbackBuffer!.GetEntryAt(row).Packed.IsSoftWrapped,
+            _inAlternateScreen ? null : _scrollbackBuffer?.FirstRowContinues);
     }
 
     internal void HandleBrowserHistoryMessage(Hwt1ViewState view, JsonElement command)
@@ -98,10 +102,10 @@ public sealed partial class Hex1bTerminal
         }
     }
 
-    internal void ResetBrowserView(Hwt1ViewState view)
+    internal bool ResetBrowserView(Hwt1ViewState view)
     {
         lock (_bufferLock)
-            view.GoLive();
+            return view.GoLive();
     }
 
     internal bool TryCaptureBrowserSnapshot(Hwt1ViewState view,

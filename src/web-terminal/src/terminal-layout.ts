@@ -1,4 +1,4 @@
-import { fittedScale } from "./terminal-sizing.js";
+import { cellSize, fittedScale } from "./terminal-sizing.js";
 import { isRecord } from "./validation.js";
 import type { TerminalGeometry, TerminalSize, TerminalSizingState } from "./types.js";
 import type { TerminalInsets, TerminalLayout, TerminalPadding, TerminalScrollbarConfiguration } from "./scrollbar-types.js";
@@ -23,13 +23,19 @@ export function contentSpace(size: TerminalSize, padding: TerminalInsets,
 }
 
 export function terminalLayout(size: TerminalSize, geometry: TerminalGeometry, primary: boolean,
-  sizing: TerminalSizingState, padding: TerminalInsets, scrollbar: false | TerminalScrollbarConfiguration): TerminalLayout {
+  sizing: TerminalSizingState, padding: TerminalInsets, scrollbar: false | TerminalScrollbarConfiguration,
+  pixelRatio: number): TerminalLayout {
   const available = contentSpace(size, padding, scrollbar);
   const scale = fittedScale(available, geometry, primary, sizing);
-  const width = geometry.columns * geometry.cellWidth * scale;
-  const height = geometry.rows * geometry.cellHeight * scale;
-  const left = Math.min(size.width, padding.left) + (available.width - width) / 2;
-  const top = Math.min(size.height, padding.top) + (available.height - height) / 2;
+  const cell = cellSize(geometry, scale, pixelRatio);
+  // Only the primary view chooses the grid. Every other view fills its space with a grid it did not choose.
+  const isSnapped = primary && sizing.mode === "auto" && geometry.columns * cell.width <= available.width &&
+    geometry.rows * cell.height <= available.height;
+  const width = geometry.columns * (isSnapped ? cell.width : geometry.cellWidth) * (isSnapped ? 1 : scale);
+  const height = geometry.rows * (isSnapped ? cell.height : geometry.cellHeight) * (isSnapped ? 1 : scale);
+  const center = (space: number) => Math.floor(space / 2 * pixelRatio) / pixelRatio;
+  const left = Math.min(size.width, padding.left) + center(available.width - width);
+  const top = Math.min(size.height, padding.top) + center(available.height - height);
   const trackWidth = scrollbar ? Math.min(scrollbar.width,
     scrollbar.placement === "overlay" ? width : Math.max(0, size.width - padding.right - left - width)) : 0;
   return Object.freeze({

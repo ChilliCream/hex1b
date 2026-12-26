@@ -15,7 +15,7 @@ public sealed partial class Hex1bTerminal
             ? _scrollbackBuffer!.GetEntries(historyRows) : [];
         var savedRows = new Dictionary<long, int>();
         for (var i = 0; i < savedHistory.Length; i++)
-            if (_savedMainTextHistoryRowIds?.TryGetValue(savedHistory[i].RowId, out var id) == true)
+            if (savedHistory[i].Packed.TextRowId is not 0 and var id)
                 savedRows[id] = i;
         for (var index = _commandMarks.Count - 1; index >= 0 && marks.Count < Hmp1CommandMarkState.MaxMarks; index--)
         {
@@ -81,11 +81,7 @@ public sealed partial class Hex1bTerminal
             {
                 if (mark.Row < discarded || _scrollbackBuffer is null)
                     continue;
-                var entry = _scrollbackBuffer.GetEntryAt(mark.Row - discarded);
-                var rowIds = _inAlternateScreen
-                    ? _savedMainTextHistoryRowIds ??= [] : _textHistoryRowIds;
-                if (!rowIds.TryGetValue(entry.RowId, out rowId))
-                    rowIds[entry.RowId] = rowId = checked(++_nextTextRowId);
+                rowId = HistoryTextRowId(_scrollbackBuffer.GetEntryAt(mark.Row - discarded).Packed);
             }
             else
             {

@@ -235,7 +235,8 @@ static void write_record(int fd, const int32_t record[2])
 
 static int spawn_start(const char* path, const char** argv, int argc,
     const char* working_dir, const char** envp, int width, int height,
-    int* out_master_fd, int* out_child_pid, int* out_startup_fd, int* error_stage)
+    int* out_master_fd, int* out_child_pid, int* out_startup_fd, int* error_stage,
+    int pixel_width, int pixel_height)
 {
     if (out_master_fd != NULL) *out_master_fd = -1;
     if (out_child_pid != NULL) *out_child_pid = -1;
@@ -249,7 +250,9 @@ static int spawn_start(const char* path, const char** argv, int argc,
     }
     struct winsize ws = {
         .ws_row = height > 0 ? height : 24,
-        .ws_col = width > 0 ? width : 80
+        .ws_col = width > 0 ? width : 80,
+        .ws_xpixel = pixel_width,
+        .ws_ypixel = pixel_height
     };
     struct sigaction sa_default;
     memset(&sa_default, 0, sizeof(sa_default));
@@ -338,7 +341,7 @@ failed:
 
 int hex1b_forkpty_shell_env_start(const char* shell_path, const char* working_dir,
     const char** envp, int width, int height, int* out_master_fd, int* out_child_pid,
-    int* out_startup_fd, int* error_stage)
+    int* out_startup_fd, int* error_stage, int pixel_width, int pixel_height)
 {
     char login_shell_name[256];
     const char* shell_name = shell_path == NULL ? NULL : strrchr(shell_path, '/');
@@ -346,15 +349,16 @@ int hex1b_forkpty_shell_env_start(const char* shell_path, const char* working_di
     snprintf(login_shell_name, sizeof(login_shell_name), "-%s", shell_name ? shell_name : "");
     const char* argv[] = { login_shell_name, NULL };
     return spawn_start(shell_path, argv, 1, working_dir, envp, width, height,
-        out_master_fd, out_child_pid, out_startup_fd, error_stage);
+        out_master_fd, out_child_pid, out_startup_fd, error_stage, pixel_width, pixel_height);
 }
 
 int hex1b_forkpty_exec_env_start(const char* exec_path, const char** argv, int argc,
     const char* working_dir, const char** envp, int width, int height,
-    int* out_master_fd, int* out_child_pid, int* out_startup_fd, int* error_stage)
+    int* out_master_fd, int* out_child_pid, int* out_startup_fd, int* error_stage,
+    int pixel_width, int pixel_height)
 {
     return spawn_start(exec_path, argv, argc, working_dir, envp, width, height,
-        out_master_fd, out_child_pid, out_startup_fd, error_stage);
+        out_master_fd, out_child_pid, out_startup_fd, error_stage, pixel_width, pixel_height);
 }
 
 static int finish_startup(int master_fd, int child_pid, int startup_fd,
@@ -478,7 +482,7 @@ int hex1b_forkpty_shell_env(
     if (out_master_fd == NULL || out_child_pid == NULL) { errno = EINVAL; return -1; }
     int master_fd, child_pid, startup_fd, stage;
     if (hex1b_forkpty_shell_env_start(shell_path, working_dir, envp, width, height,
-        &master_fd, &child_pid, &startup_fd, &stage) < 0) return -1;
+        &master_fd, &child_pid, &startup_fd, &stage, 0, 0) < 0) return -1;
     return finish_startup(master_fd, child_pid, startup_fd, out_master_fd, out_child_pid);
 }
 
@@ -501,16 +505,18 @@ int hex1b_forkpty_shell(
  * @param master_fd  Master file descriptor
  * @param width      New terminal width in columns
  * @param height     New terminal height in rows
+ * @param pixel_width   New terminal width in pixels, 0 when unknown
+ * @param pixel_height  New terminal height in pixels, 0 when unknown
  * 
  * @return 0 on success, -1 on error
  */
-int hex1b_resize(int master_fd, int width, int height)
+int hex1b_resize(int master_fd, int width, int height, int pixel_width, int pixel_height)
 {
     struct winsize ws;
     ws.ws_row = height;
     ws.ws_col = width;
-    ws.ws_xpixel = 0;
-    ws.ws_ypixel = 0;
+    ws.ws_xpixel = pixel_width;
+    ws.ws_ypixel = pixel_height;
     return ioctl(master_fd, TIOCSWINSZ, &ws);
 }
 
@@ -644,7 +650,7 @@ int hex1b_forkpty_exec_env(
     if (out_master_fd == NULL || out_child_pid == NULL) { errno = EINVAL; return -1; }
     int master_fd, child_pid, startup_fd, stage;
     if (hex1b_forkpty_exec_env_start(exec_path, argv, argc, working_dir, envp, width, height,
-        &master_fd, &child_pid, &startup_fd, &stage) < 0) return -1;
+        &master_fd, &child_pid, &startup_fd, &stage, 0, 0) < 0) return -1;
     return finish_startup(master_fd, child_pid, startup_fd, out_master_fd, out_child_pid);
 }
 

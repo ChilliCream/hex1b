@@ -1162,9 +1162,13 @@ internal sealed class KgpTerminalGraphicsState
                     .HasValue)
                 .ToDictionary();
         }
-        var rowIndices = new Dictionary<long, int>(historyRows.Count);
-        for (var i = 0; i < historyRows.Count; i++)
-            rowIndices.Add(historyRows[i].RowId, i);
+        // Runs for every frame, so history without images must cost nothing.
+        var rowIndices = new Dictionary<long, int>();
+        if (active.HistoryPlacements.Count > 0)
+        {
+            for (var i = 0; i < historyRows.Count; i++)
+                rowIndices.Add(historyRows[i].RowId, i);
+        }
         var virtualOrigins = new Dictionary<long, (int Row, int Column)>();
         foreach (var (rowId, _) in active.HistoryPlacements)
         {
@@ -1193,7 +1197,7 @@ internal sealed class KgpTerminalGraphicsState
                     cellPixelWidth,
                     cellPixelHeight,
                     virtualOrigins,
-                    historyRows[historyIndex].Row.Rendition == LineRendition.SingleWidth ? 1 : 2);
+                    historyRows[historyIndex].Packed.Rendition == LineRendition.SingleWidth ? 1 : 2);
             }
 
             for (var row = 0; row < screenHeight; row++)
@@ -1329,7 +1333,7 @@ internal sealed class KgpTerminalGraphicsState
                     cellPixelWidth,
                     cellPixelHeight,
                     snapshotPlacements,
-                    historyRows[historyIndex].Row.Rendition == LineRendition.SingleWidth ? 1 : 2);
+                    historyRows[historyIndex].Packed.Rendition == LineRendition.SingleWidth ? 1 : 2);
             }
 
             for (var row = 0; row < screenHeight; row++)
@@ -1659,6 +1663,21 @@ internal sealed class KgpTerminalGraphicsState
 
     private static void ReconcileImageReferences(ScreenState screen)
     {
+        // Runs for every scrolled line, so a screen without images must cost nothing.
+        if (screen.Placements.Count == 0 && screen.VirtualPlacements.Count == 0 && screen.HistoryPlacements.Count == 0)
+        {
+            screen.HistoryReferences.Clear();
+            screen.VirtualReferences.Clear();
+            return;
+        }
+
+        RemoveUnavailablePlacements(screen);
+        RebuildHistoryReferences(screen);
+        RebuildVirtualReferences(screen);
+    }
+
+    private static void RemoveUnavailablePlacements(ScreenState screen)
+    {
         // Deletion and quota policy live in the image store. If either removes
         // data, discard the now-invalid placement ownership and its descendants.
         // Virtual prototypes intentionally survive unavailable client data so
@@ -1684,8 +1703,6 @@ internal sealed class KgpTerminalGraphicsState
            screen,
            orphaned,
            reclaimSelectedImages: true);
-        RebuildHistoryReferences(screen);
-        RebuildVirtualReferences(screen);
     }
 
     private static bool HasMatchingImageGeneration(

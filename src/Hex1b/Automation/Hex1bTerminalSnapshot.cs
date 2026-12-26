@@ -93,7 +93,9 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
         Width = snapshotWidth;
         Height = totalHeight;
 
-        _cells = new TerminalCell[totalHeight, snapshotWidth];
+        // The captured screen belongs to this snapshot, so without scrollback rows it needs no second copy.
+        var screenBuffer = state.ScreenBuffer;
+        _cells = scrollbackRows.Length == 0 ? screenBuffer : new TerminalCell[totalHeight, snapshotWidth];
         _lineRenditions = new LineRendition[totalHeight];
         _logicalWidths = new int[totalHeight];
         _softWrappedRows = new bool[totalHeight];
@@ -124,13 +126,13 @@ public sealed class Hex1bTerminalSnapshot : IHex1bTerminalRegion, IDisposable
         }
 
         // Fill visible area (below scrollback)
-        var screenBuffer = state.ScreenBuffer;
         for (int y = 0; y < terminalHeight; y++)
         {
             int copyWidth = Math.Min(terminalWidth, snapshotWidth);
-            for (int x = 0; x < copyWidth; x++)
+            if (_cells != screenBuffer)
             {
-                _cells[scrollbackRows.Length + y, x] = screenBuffer[y, x];
+                for (int x = 0; x < copyWidth; x++)
+                    _cells[scrollbackRows.Length + y, x] = screenBuffer[y, x];
             }
             _softWrappedRows[scrollbackRows.Length + y] = screenBuffer[y, terminalWidth - 1].IsSoftWrap;
             InitializeRowGeometry(scrollbackRows.Length + y, copyWidth);

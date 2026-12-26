@@ -27,7 +27,7 @@ import { LinkDetection } from "./link-detection.js";
 import { normalizeLinks } from "./link-options.js";
 import type { DetectedLink, LinkDetectionSnapshot } from "./link-detection.js";
 import type { MouseCapture, PointerHyperlink } from "./mouse-input.js";
-import type { CopySelectionOptions, InputActionHandler, InputDecision, InputBinding,
+import type { CopySelectionOptions, TerminalFindDirection, TerminalFindResult, InputActionHandler, InputDecision, InputBinding,
   TerminalActionName, TerminalGeometry, TerminalInput, TerminalInputContext, TerminalPeer,
   TerminalRendererPreference, TerminalSelection, TerminalSizing, TerminalSizingState, TerminalStats, TerminalViewport,
   TerminalProgress, TerminalShellIntegration, TerminalWorkingDirectory, TerminalCommandMark,
@@ -48,6 +48,8 @@ function requiredElement<T extends Element>(root: ParentNode, selector: string, 
  * First-party HWT1 client. Owns only the element it appends, not the caller's
  * container or the server terminal. The HWT1 wire and this spike API evolve together.
  */
+const pixelRatio = () => globalThis.devicePixelRatio || 1;
+
 export class WebTerminal implements WebTerminalHandle {
   readonly element: HTMLDivElement;
   #options: WebTerminalOptions;
@@ -109,6 +111,8 @@ export class WebTerminal implements WebTerminalHandle {
   #inspectionError = "";
   #copySerial = 0;
   #copying = false;
+  #copyOnSelect: boolean;
+  #selectionToCopy = false;
   #policy: InputPolicy;
   #actions: Map<string, InputActionHandler>;
   #clipboardAction = false;
@@ -163,6 +167,9 @@ export class WebTerminal implements WebTerminalHandle {
     if (options.preserveOnDisconnect !== undefined && typeof options.preserveOnDisconnect !== "boolean")
       throw new TypeError("preserveOnDisconnect must be a boolean");
     this.#preserveOnDisconnect = options.preserveOnDisconnect ?? false;
+    if (options.copyOnSelect !== undefined && typeof options.copyOnSelect !== "boolean")
+      throw new TypeError("copyOnSelect must be a boolean");
+    this.#copyOnSelect = options.copyOnSelect ?? false;
     this.#renderer = normalizeRenderer(options.renderer);
     this.#colorMode = normalizeColorMode(options.colorMode);
     this.#palettes = {
@@ -171,7 +178,8 @@ export class WebTerminal implements WebTerminalHandle {
     };
     this.#padding = normalizePadding(options.padding);
     this.#scrollbar = normalizeScrollbar(options.scrollbar);
-    this.#layout = terminalLayout(this.#size, this.#geometry, false, this.#sizing, this.#padding, this.#scrollbar);
+    this.#layout = terminalLayout(this.#size, this.#geometry, false, this.#sizing, this.#padding, this.#scrollbar,
+      pixelRatio());
     if (options.workerUrl !== undefined && !(options.workerUrl instanceof URL) &&
         (typeof options.workerUrl !== "string" || !options.workerUrl.trim()))
       throw new TypeError("workerUrl must be a nonempty URL string or URL");
@@ -192,7 +200,9 @@ export class WebTerminal implements WebTerminalHandle {
       onChange: (revision, links) => {
         if (this.#disposed || !this.#connected || revision !== this.#linkRevision) return;
         this.#detectedLinks = links;
-        this.#replacePresentedLinks([]);
+        // Text that a frame left alone reports the same links again; those stay active without a gap.
+        const presented = new Set(this.#presentedLinks.map(link => link.id));
+        this.#replacePresentedLinks(links.filter(link => presented.has(link.id)));
         this.#requestLinkDecorations();
       },
       onError: error => {
@@ -244,13 +254,14 @@ export class WebTerminal implements WebTerminalHandle {
     if (this.#options.signal?.aborted) throw this.#options.signal.reason;
     const url = workerWebSocketUrl(this.#transport);
     const scale = this.#options.scale === undefined || this.#options.scale === "auto"
-      ? Math.min(3, Math.max(0.5, window.devicePixelRatio || 1)) : this.#options.scale;
+      ? 3 : this.#options.scale;
     if (!Number.isFinite(scale) || scale < 0.5 || scale > 3) throw new RangeError("Backing scale must be 0.5-3 or 'auto'");
     const font = normalizeFont(this.#options.font, location.href);
     this.#sizing = normalizeSizing(this.#options.sizing);
     const shadow = this.element.attachShadow({ mode: "open" });
-    shadow.innerHTML = `
-      <style>
+    // A constructed sheet also applies under a content security policy without inline styles.
+    const styles = new CSSStyleSheet();
+    styles.replaceSync(`
         ${terminalThemeCss}
         :host { display: block; }
         .viewport { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; }
@@ -271,8 +282,9 @@ export class WebTerminal implements WebTerminalHandle {
         .inspection button:focus-visible { outline: 2px solid var(--cp-view-accent); outline-offset: 2px; }
         .inspection-message { color: var(--cp-view-text-muted); max-width: 100%; }
         .inspection-message[data-level=error] { color: var(--cp-view-danger); }
-        textarea { position: absolute; width: 1px; height: 1px; opacity: 0; left: 0; top: 0; padding: 0; border: 0; resize: none; }
-      </style>
+        textarea { position: absolute; width: 1px; height: 1px; opacity: 0; left: 0; top: 0; padding: 0; border: 0; resize: none; }`);
+    shadow.adoptedStyleSheets = [styles];
+    shadow.innerHTML = `
       <div class="viewport"><div class="surface">
         <canvas aria-hidden="true"></canvas>
         <div class="highlights" part="selection-highlights" aria-hidden="true"></div>
@@ -356,13 +368,23 @@ export class WebTerminal implements WebTerminalHandle {
       lineRenditions: () => this.#lineRenditions,
       state: () => ({ historical: !this.viewport.following || this.viewport.pending, readOnly: this.#readOnly,
         selection: this.selection }),
-      begin: (point, selection) => inspect(() => this.#history.begin(point, selection)),
+      begin: (point, selection) => inspect(() => {
+        this.#supersedeSelectionCopy();
+        this.#history.begin(point, selection);
+      }),
       extend: point => inspect(() => this.#history.extend(point)),
       scroll: (delta, endpoint) => inspect(() => {
         this.#history.scroll(delta, endpoint);
         this.#scrollbarController?.activity();
       }),
-      end: cancelled => this.#history.endGesture(cancelled),
+      end: cancelled => {
+        if (cancelled) this.#selectionToCopy = false;
+        this.#history.endGesture(cancelled);
+      },
+      complete: () => {
+        this.#selectionToCopy = this.#copyOnSelect;
+        this.#copyFinishedSelection();
+      },
       resolve: input => this.#resolveInput(input),
       execute: (decision, input) => this.#executeInputAction(decision, input),
       hyperlink: point => this.#linkAt(point),
@@ -439,10 +461,7 @@ export class WebTerminal implements WebTerminalHandle {
       void Promise.resolve(this.#transportFrame?.promise)
         .then(() => this.#transportSession?.send(message.control))
         .then(() => this.#post({ type: "transportSent" }))
-        .catch(error => {
-          if (!this.#disposed && !this.#transportSession?.closing)
-            this.#post({ type: "transportError", message: errorMessage(error) });
-        });
+        .catch(error => this.#transportFailed(error));
     } else if (message.type === "transportReceived") {
       this.#transportFrame?.resolve();
       this.#transportFrame = undefined;
@@ -481,7 +500,7 @@ export class WebTerminal implements WebTerminalHandle {
         row.push(range);
         this.#osc8Rows.set(range.row, row);
       }
-      this.#replacePresentedLinks([]);
+      if (message.linkGeneration !== this.#linkGeneration) this.#replacePresentedLinks([]);
       this.#pendingLinks = undefined;
       const first = !this.#hasGeometry;
       const geometryChanged = first || (["columns", "rows", "cellWidth", "cellHeight", "mouseTracking"] as const)
@@ -578,7 +597,8 @@ export class WebTerminal implements WebTerminalHandle {
   }
 
   #fit() {
-    const next = terminalLayout(this.#size, this.#geometry, this.#peer.isPrimary, this.#sizing, this.#padding, this.#scrollbar);
+    const next = terminalLayout(this.#size, this.#geometry, this.#peer.isPrimary, this.#sizing, this.#padding, this.#scrollbar,
+      pixelRatio());
     const changed = JSON.stringify(next) !== JSON.stringify(this.#layout);
     this.#layout = next;
     const { width, height, left, top } = next.content;
@@ -598,12 +618,13 @@ export class WebTerminal implements WebTerminalHandle {
         if (!this.#disposed) this.#options.onLayoutChange?.(this.layout);
       });
     }
-    const dpr = window.devicePixelRatio || 1;
-    this.#post({ type: "viewport", width: Math.ceil(width * dpr), height: Math.ceil(height * dpr) });
+    const dpr = pixelRatio();
+    this.#post({ type: "viewport", width: Math.round(width * dpr), height: Math.round(height * dpr) });
   }
 
   #fittedGrid() {
-    return requestedGrid(contentSpace(this.#size, this.#padding, this.#scrollbar), this.#geometry, this.#sizing);
+    return requestedGrid(contentSpace(this.#size, this.#padding, this.#scrollbar), this.#geometry, this.#sizing,
+      pixelRatio());
   }
 
   #queueResize(includeFixed = false) {
@@ -628,7 +649,15 @@ export class WebTerminal implements WebTerminalHandle {
     if (!this.#connected || this.#disposed) throw new Error("Terminal view is not connected");
     if (this.#readOnly && ["input", "paste", "key", "mouse", "resize", "requestPrimary"].includes(command.type))
       throw new Error("Terminal view does not accept input");
-    this.#post({ type: "command", command });
+    // A custom transport lives in this page. The way through the worker and back can delay a key by a whole picture.
+    if (this.#transportSession)
+      void this.#transportSession.send(JSON.stringify(command)).catch(error => this.#transportFailed(error));
+    else this.#post({ type: "command", command });
+  }
+
+  #transportFailed(error: unknown): void {
+    if (!this.#disposed && !this.#transportSession?.closing)
+      this.#post({ type: "transportError", message: errorMessage(error) });
   }
 
   #inputCommand(command: InputCommand): void {
@@ -666,6 +695,26 @@ export class WebTerminal implements WebTerminalHandle {
     this.#scrollbarController?.refresh();
     this.#options.onViewportChange?.(viewport);
     this.#options.onSelectionChange?.(selection);
+    this.#copyFinishedSelection();
+  }
+
+  /** The producer resolves the text after the gesture ended, so the copy waits for the settled selection. */
+  #copyFinishedSelection(): void {
+    const { status, text } = this.selection;
+    if (!this.#selectionToCopy || status === "pending") return;
+    this.#selectionToCopy = false;
+    if (status !== "valid" || !text) return;
+    const copying = this.copySelection();
+    const serial = this.#copySerial;
+    copying.catch(error => { if (serial === this.#copySerial) this.#actionFailed(error); });
+  }
+
+  /** The next click of a multiple click replaces the selection, which is not a failure of the copy before it. */
+  #supersedeSelectionCopy(): void {
+    this.#selectionToCopy = false;
+    if (!this.#copyOnSelect || !this.#copying) return;
+    this.#copySerial++;
+    this.#copying = false;
   }
 
   scrollLines(delta: number): void { this.#history.scroll(delta); this.#scrollbarController?.activity(); }
@@ -709,6 +758,10 @@ export class WebTerminal implements WebTerminalHandle {
     this.#scrollbarController?.invalidate();
   }
   clearSelection() { this.#inspectionError = ""; this.#history.clear(); }
+  findText(text: string, direction: TerminalFindDirection): Promise<TerminalFindResult | undefined> {
+    this.#scrollbarController?.activity();
+    return this.#history.find(text, direction);
+  }
 
   /** Re-notifies selection UI hosts after an external styling/policy change. */
   refreshSelectionUI() {
@@ -947,15 +1000,13 @@ export class WebTerminal implements WebTerminalHandle {
 
   #acceptLinkSnapshot(snapshot: LinkDetectionSnapshot): void {
     this.#linkSnapshot = snapshot;
-    this.#detectedLinks = [];
-    this.#replacePresentedLinks([]);
     this.#pendingLinks = undefined;
     this.#linkDetector.update(snapshot);
     this.#mouse?.refresh();
   }
 
   #detectedPointerId(link: DetectedLink): string {
-    return `detected/${this.#linkGeneration}/${this.#linkRevision}/${link.id}`;
+    return `detected/${this.#linkGeneration}/${link.id}`;
   }
 
   #replacePresentedLinks(links: readonly DetectedLink[]): void {
@@ -994,7 +1045,7 @@ export class WebTerminal implements WebTerminalHandle {
         ? (!/[\u0000-\u0020\u007f]/u.test(osc8.uri) && URL.canParse(osc8.uri) ? osc8.uri : null)
         : this.#hyperlinks.at(point);
       if (!target || (this.#links.osc8 && this.#linkSnapshot?.revision !== this.#linkRevision)) return null;
-      return { id: `osc8/${this.#linkGeneration}/${this.#linkRevision}/${osc8.row}/${osc8.startColumn}/${osc8.endColumn}`,
+      return { id: `osc8/${this.#linkGeneration}/${osc8.row}/${osc8.startColumn}/${osc8.endColumn}/${target}`,
         target, activation: "modifierClick" };
     }
     const detection = this.#links.detection;

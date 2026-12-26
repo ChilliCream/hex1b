@@ -39,6 +39,11 @@ public sealed partial class Hex1bTerminal
     private void ShiftScreenRows(int top, int bottom, int left, int right, bool down,
         List<CellImpact>? impacts, bool damageSixel = true)
     {
+        if (impacts is null && !damageSixel && left == 0 && right == _width - 1)
+        {
+            _screenBuffer.RotateRows(top, bottom, down, CreateEraseCell());
+            return;
+        }
         if (down)
         {
             for (var row = bottom; row > top; row--)

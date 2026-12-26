@@ -735,7 +735,7 @@ capture, and main/alternate-buffer state. The default clipboard policy does
 not special-case the alternate screen, but hosts may do so. This layer does not
 replicate Hex1bApp's widget hierarchy, focus router, or multi-key sequences.
 HWT1 still carries input intent; the server encodes keys, mouse, and bracketed
-paste. Clipboard permission failures and the 64 KiB input-message bound are
+paste. Clipboard permission failures and the 8 MiB input-message bound are
 reported locally. Large/multiline paste confirmation remains future work.
 
 ### Replaceable selection presentation

@@ -84,6 +84,21 @@ test("worker is lazy; advance rebases in-flight and cached matches without regex
   assert.equal(worker.messages.length, 0);
 });
 
+test("a wrapped link never keeps its old cells when a resize joins its rows", t => {
+  const state = setup(t);
+  const text = "    foo ";
+  const wrapped = { ...snapshot(text), columns: 4, rows: 2 };
+  wrapped.cells[3].attributes = 1024;
+  state.detector.update(wrapped);
+  state.worker().flush();
+  assert.deepEqual(state.last().links[0].activation.ranges, [{ row: 1, startColumn: 0, endColumn: 3 }]);
+  const seen = state.changes.length;
+  state.detector.update(snapshot(text, 2));
+  state.worker().flush();
+  assert.deepEqual(state.changes.slice(seen).flatMap(change => change.links).map(link => link.activation.ranges),
+    [[{ row: 0, startColumn: 4, endColumn: 7 }]]);
+});
+
 test("OSC occupancy blocks all detected candidates even unsafe schemes", t => {
   const state = setup(t);
   const source = snapshot();
@@ -112,6 +127,28 @@ test("resolver rejection, overrides, frozen inputs and rule precedence", t => {
   assert.equal(state.last().links[0].action, "other");
   assert.equal(state.last().links[0].activation.data, data);
   assert.equal(Object.isFrozen(data), false);
+});
+
+test("a resolver shortens its link and leaves the other cells to later rules", t => {
+  const state = setup(t, [rule("word", { pattern: /foo\)/g, resolve: () => ({ target: "foo", length: 3 }) }),
+    rule("bracket", { pattern: /\)/g })]);
+  state.detector.update(snapshot(" foo) "));
+  state.worker().flush(); state.worker().flush();
+  assert.deepEqual(state.last().links.map(({ activation }) => [activation.ruleId, activation.text, activation.ranges]), [
+    ["word", "foo", [{ row: 0, startColumn: 1, endColumn: 4 }]],
+    ["bracket", ")", [{ row: 0, startColumn: 4, endColumn: 5 }]],
+  ]);
+});
+
+test("a resolver length outside its match disables the rule", t => {
+  for (const length of [0, -1, 1.5, 4, "3"]) {
+    const state = setup(t, [rule("bad", { resolve: () => ({ target: "foo", length }) })]);
+    state.detector.update(snapshot());
+    state.worker().flush();
+    assert.equal(state.errors[0]?.code, "resolver", String(length));
+    assert.equal(state.last().links.length, 0);
+    t.mock.restoreAll();
+  }
 });
 
 test("bad resolvers disable the entire rule until configuration replacement", t => {
