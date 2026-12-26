@@ -335,7 +335,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         _readChanged?.TrySetResult();
         _readChanged = null;
     }
-    
+
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
