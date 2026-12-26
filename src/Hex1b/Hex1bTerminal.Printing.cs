@@ -12,35 +12,54 @@ public sealed partial class Hex1bTerminal
         GetActiveCharset() != '0' && _sixelGraphicsState.ActivePlacements.Count == 0;
 
     /// <summary>
-    /// Writes printable ASCII. The first and last cell of each row segment take the general path, which handles
-    /// wrapping and wide glyphs that the text cuts in half. The cells between them are plain overwrites.
+    /// Writes printable ASCII as plain overwrites of row segments. The first or last cell of a segment takes the
+    /// general path when a wrap is pending, margins are active or the text starts or ends inside a wide glyph.
     /// </summary>
     private bool WritePlainText(ReadOnlySpan<char> text)
     {
         while (!text.IsEmpty)
         {
-            if (!WriteGrapheme(AsciiGraphemes[text[0]], 1, impacts: null))
-                return false;
-            text = text[1..];
-            if (_pendingWrap)
-                continue;
+            var right = PrintRightMargin(_cursorY, _cursorX);
+            if (_pendingWrap || _declrmm || _cursorX > right || _screenBuffer[_cursorY, _cursorX].Character == "")
+            {
+                if (!WriteGrapheme(AsciiGraphemes[text[0]], 1, impacts: null))
+                    return false;
+                text = text[1..];
+                if (_pendingWrap || text.IsEmpty)
+                    continue;
+                right = PrintRightMargin(_cursorY, _cursorX);
+            }
 
-            var count = Math.Min(text.Length - 1, PrintRightMargin(_cursorY, _cursorX) - _cursorX);
-            if (count <= 0)
+            var count = Math.Min(text.Length, right - _cursorX + 1);
+            var row = _screenBuffer.Row(_cursorY, Math.Min(_cursorX + count, right) + 1);
+            if ((_declrmm || row[_cursorX + count - 1].Character == "") && --count == 0)
                 continue;
             var end = _cursorX + count;
-            var row = _screenBuffer.Row(_cursorY, end + 1);
-            if (row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
+            if (end <= right && row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
                 SetCell(_cursorY, end, TerminalCell.Empty);
 
-            var style = _lastPrintedCell;
-            for (var offset = 0; offset < count; offset++)
+            var writtenAt = _outputTime;
+            var attributes = _cursorProtected ? _currentAttributes | CellAttributes.Protected : _currentAttributes;
+            var style = new TerminalCell(
+                " ", _currentForeground, _currentBackground, attributes, Sequence: 0, writtenAt,
+                TrackedHyperlink: null, _currentUnderlineColor, _currentUnderlineStyle);
+            var sequence = _writeSequence;
+            var cells = row.Slice(_cursorX, count);
+            for (var offset = 0; offset < cells.Length; offset++)
             {
-                ref var cell = ref row[_cursorX + offset];
+                ref var cell = ref cells[offset];
                 cell.TrackedHyperlink?.Release();
-                cell = style with { Character = AsciiGraphemes[text[offset]], Sequence = ++_writeSequence };
+                cell = style with { Character = AsciiGraphemes[text[offset]], Sequence = ++sequence };
             }
-            _cursorX = end;
+            _writeSequence = sequence;
+
+            _lastPrintedCell = cells[^1];
+            _hasLastPrintedCell = true;
+            _lastPrintedCellX = end - 1;
+            _lastPrintedCellY = _cursorY;
+            _lastPrintedCellWidth = 1;
+            _cursorX = Math.Min(end, right);
+            _pendingWrap = end > right;
             text = text[count..];
         }
         return true;
@@ -150,7 +169,7 @@ public sealed partial class Hex1bTerminal
             SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
 
         var sequence = ++_writeSequence;
-        var writtenAt = _timeProvider.GetUtcNow();
+        var writtenAt = _outputTime;
         var attributes = source.HasValue ? source.Value.Attributes :
             _cursorProtected ? _currentAttributes | CellAttributes.Protected : _currentAttributes;
         hyperlink?.AddRef();
