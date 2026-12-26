@@ -86,6 +86,32 @@ public class PlainOutputTests
     }
 
     [TestMethod]
+    [DataRow("xxx", "xxxy", DisplayName = "plain output")]
+    [DataRow("xx\u00e9", "xx\u00e9y", DisplayName = "general grapheme printing")]
+    [DataRow("x\x1b[2b", "xxxy", DisplayName = "repeat character")]
+    public async Task Output_OverWideHeadSplitByMarginScroll_KeepsOverwrittenText(string overwrite, string expected)
+    {
+        await using var observed = new ObservedTerminal(width: 12, height: 4);
+        // Scroll only columns 4 through 12, leaving the head of 界 next to the continuation of 文.
+        const string setup = "  \u754c\r\n  \u6587\x1b[?69h\x1b[4;12s\x1b[1S\x1b[?69l\x1b[H";
+        await observed.WriteAsync(Encoding.UTF8.GetBytes(setup));
+        using (var before = observed.Terminal.CreateSnapshot())
+        {
+            var head = before.GetCell(2, 0);
+            var continuation = before.GetCell(3, 0);
+            Assert.AreEqual("\u754c", head.Character);
+            Assert.AreEqual("", continuation.Character);
+            Assert.AreNotEqual(head.Sequence, continuation.Sequence);
+        }
+
+        await observed.WriteAsync(Encoding.UTF8.GetBytes(overwrite));
+        await observed.WriteAsync("y"u8.ToArray());
+
+        using var after = observed.Terminal.CreateSnapshot();
+        Assert.StartsWith(expected, after.GetLine(0));
+    }
+
+    [TestMethod]
     public async Task Output_PlainStartOfChunk_IsAppliedAndCapturedWithTheRest()
     {
         const string output = "one\r\ntwo\r\n\x1b[31mred";

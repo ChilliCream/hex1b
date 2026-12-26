@@ -65,9 +65,11 @@ public sealed partial class Hex1bTerminal
         return true;
     }
 
-    // The stored sequence handles adjusted grapheme widths and distinguishes empty Sixel cells.
+    // Matching sequences handle adjusted widths. A margin scroll can leave a wide head
+    // beside a continuation from a different glyph, so also check the head's measured width.
     private static bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
-        next.Character == "" && head.Character is not (null or "" or " ") && head.Sequence == next.Sequence;
+        next.Character == "" && head.Character is not (null or "" or " ") &&
+        (head.Sequence == next.Sequence || DisplayWidth.GetGraphemeWidth(head.Character) > 1);
 
     private int PrintRightMargin(int row, int column) =>
         _declrmm && column >= _marginLeft && column <= _marginRight
