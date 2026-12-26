@@ -1181,7 +1181,7 @@ internal sealed class KgpTerminalGraphicsState
 
         var screenWidth = Math.Min(width, screenBuffer.GetLength(1));
         var screenHeight = Math.Min(height, screenBuffer.GetLength(0));
-        var screenRow = new TerminalCell[screenWidth];
+        var screenRow = active.VirtualPlacements.Count > 0 ? new TerminalCell[screenWidth] : [];
         if (active.VirtualPlacements.Count > 0)
         {
             for (var historyIndex = 0;

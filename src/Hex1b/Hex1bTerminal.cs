@@ -2273,11 +2273,13 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         ScrollbackWidth scrollbackWidth,
         int? textViewportTop = null,
         bool includeAllKgpImages = false,
-        bool includeSavedTitles = false)
+        bool includeSavedTitles = false,
+        Hwt1ScreenCapture? screenCapture = null)
     {
         lock (_bufferLock)
         {
-            var screenBuffer = new TerminalCell[_height, _width];
+            screenCapture?.Update(_screenBuffer);
+            var screenBuffer = screenCapture?.Cells ?? new TerminalCell[_height, _width];
             var lineRenditions = _screenBuffer.CopyRenditions();
             if (textViewportTop is int top)
             {
@@ -2289,13 +2291,16 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                         screenBuffer[row, column] = text.Cell(top + row, column);
                 }
             }
-            else
+            else if (screenCapture is null)
                 _screenBuffer.CopyCellsTo(screenBuffer);
-            for (int y = 0; y < _height; y++)
+            if (screenCapture is null)
             {
-                for (int x = 0; x < _width; x++)
+                for (int y = 0; y < _height; y++)
                 {
-                    screenBuffer[y, x].TrackedHyperlink?.AddRef();
+                    for (int x = 0; x < _width; x++)
+                    {
+                        screenBuffer[y, x].TrackedHyperlink?.AddRef();
+                    }
                 }
             }
 
@@ -2380,7 +2385,8 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
                 [.. _commandMarks])
             {
                 LineRenditions = lineRenditions,
-                ProgramStatus = _programStatus
+                ProgramStatus = _programStatus,
+                ChangedRows = screenCapture?.ChangedRows
             };
         }
     }
