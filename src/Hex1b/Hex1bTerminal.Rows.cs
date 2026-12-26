@@ -70,7 +70,7 @@ public sealed partial class Hex1bTerminal
             end++;
         if (end == _cursorX)
             return 0;
-        if (row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
+        if (row[end].Character == "")
             SetCell(_cursorY, end, TerminalCell.Empty);
 
         var cells = row[_cursorX..end];

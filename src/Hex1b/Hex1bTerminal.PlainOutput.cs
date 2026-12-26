@@ -66,7 +66,8 @@ public sealed partial class Hex1bTerminal
 
             var cursorXBefore = _cursorX;
             var cursorYBefore = _cursorY;
-            var length = output.IndexOfAny((byte)'\r', (byte)'\n');
+            var chunk = output[..Math.Min(output.Length, buffer.Length)];
+            var length = chunk.IndexOfAny((byte)'\r', (byte)'\n');
             bool applied;
             if (length == 0)
             {
@@ -76,8 +77,8 @@ public sealed partial class Hex1bTerminal
             }
             else
             {
-                length = Math.Min(length < 0 ? output.Length : length, buffer.Length);
-                var text = output[..length];
+                length = length < 0 ? chunk.Length : length;
+                var text = chunk[..length];
                 applied = CanWritePlainText()
                     ? WritePlainText(buffer[..Encoding.ASCII.GetChars(text, buffer)])
                     : ApplyTextToken(new TextToken(Encoding.ASCII.GetString(text)), impacts: null);

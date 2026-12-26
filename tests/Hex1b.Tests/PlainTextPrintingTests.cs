@@ -90,6 +90,19 @@ public class PlainTextPrintingTests
     }
 
     [TestMethod]
+    public void ApplyTokens_RepeatOverAdjustedWidthGrapheme_KeepsOverwrittenAscii()
+    {
+        using var terminal = Create();
+        Feed(terminal, "\x1b[1;4H\u0E01\u0E33\x1b[Hx");
+
+        Feed(terminal, "\x1b[4b");
+
+        var cells = terminal.GetScreenBuffer();
+        Assert.AreEqual("x", cells[0, 3].Character);
+        Assert.AreEqual("x", cells[0, 4].Character);
+    }
+
+    [TestMethod]
     public void ApplyTokens_PlainTextOverHyperlink_ReleasesOneReferencePerCell()
     {
         using var terminal = Create();

@@ -50,11 +50,39 @@ public class PlainOutputTests
     }
 
     [TestMethod]
-    public async Task Output_LongPlainLine_MatchesTokenPath()
+    [DataRow(255)]
+    [DataRow(256)]
+    [DataRow(257)]
+    public async Task Output_LongPlainLinesWithCrAndLfNearChunkBoundary_MatchesTokenPath(int length)
     {
-        var line = string.Concat(Enumerable.Range(0, 200).Select(value => $"{value} "));
+        var first = new string('x', length - 1) + "!";
+        var second = new string('y', length - 1) + "?";
+        var output = first + "\r" + second + "\nN\r\nend";
 
-        await AssertMatchesTokenPathAsync("long line", Encoding.ASCII.GetBytes(line + "\r\n" + line));
+        await AssertMatchesTokenPathAsync("long lines", Encoding.ASCII.GetBytes(output));
+    }
+
+    [TestMethod]
+    [DataRow(4, 15, 257, DisplayName = "256-byte split")]
+    [DataRow(2, 1, 82, DisplayName = "first cell after pending wrap")]
+    public async Task Output_PlainChunkOverAdjustedWidthGrapheme_KeepsOverwrittenAscii(int row, int column, int length)
+    {
+        const string grapheme = "\u0E01\u0E33";
+        var x = column - 1;
+        var y = row - 1;
+        await using var observed = new ObservedTerminal(width: 80, height: 5);
+        await observed.WriteAsync(Encoding.UTF8.GetBytes($"\x1b[{row};{column}H{grapheme}\x1b[H"));
+        using (var before = observed.Terminal.CreateSnapshot())
+        {
+            Assert.AreEqual(grapheme, before.GetCell(x, y).Character);
+            Assert.AreEqual("", before.GetCell(x + 1, y).Character);
+        }
+
+        await observed.WriteAsync(Encoding.ASCII.GetBytes(new string('x', length)));
+
+        using var after = observed.Terminal.CreateSnapshot();
+        Assert.AreEqual("x", after.GetCell(x, y).Character);
+        Assert.AreEqual("x", after.GetCell(x + 1, y).Character);
     }
 
     [TestMethod]
@@ -132,7 +160,7 @@ public class PlainOutputTests
         private readonly Hex1bMetrics _metrics = new();
         private readonly MeterListener _listener = new();
 
-        internal ObservedTerminal(IHex1bTerminalWorkloadFilter? filter = null)
+        internal ObservedTerminal(IHex1bTerminalWorkloadFilter? filter = null, int width = 12, int height = 4)
         {
             _listener.InstrumentPublished = (instrument, listener) =>
             {
@@ -145,7 +173,7 @@ public class PlainOutputTests
 
             var builder = Hex1bTerminal.CreateBuilder().WithWorkload(_workload)
                 .WithHeadless(new TerminalCapabilities { SupportsRetroactiveVariationSelectors = true })
-                .WithDimensions(12, 4).WithScrollback(20).WithMetrics(_metrics);
+                .WithDimensions(width, height).WithScrollback(20).WithMetrics(_metrics);
             if (filter is not null)
                 builder.AddWorkloadFilter(filter);
             Terminal = builder.Build();

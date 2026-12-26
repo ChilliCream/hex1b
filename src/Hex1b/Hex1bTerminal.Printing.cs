@@ -35,7 +35,8 @@ public sealed partial class Hex1bTerminal
             if ((_declrmm || row[_cursorX + count - 1].Character == "") && --count == 0)
                 continue;
             var end = _cursorX + count;
-            if (end <= right && row[end].Character == "" && DisplayWidth.GetGraphemeWidth(row[end - 1].Character) > 1)
+            // The stored continuation, not the head's measured width, tells us which cell would be orphaned.
+            if (end <= right && row[end].Character == "")
                 SetCell(_cursorY, end, TerminalCell.Empty);
 
             var writtenAt = _outputTime;
@@ -163,9 +164,7 @@ public sealed partial class Hex1bTerminal
                 SetCell(_cursorY, _cursorX - 1, TerminalCell.Empty, impacts);
         }
         var endColumn = _cursorX + graphemeWidth;
-        if (endColumn <= rightMargin &&
-            _screenBuffer[_cursorY, endColumn].Character == "" &&
-            DisplayWidth.GetGraphemeWidth(_screenBuffer[_cursorY, endColumn - 1].Character) > 1)
+        if (graphemeWidth > 0 && endColumn <= rightMargin && _screenBuffer[_cursorY, endColumn].Character == "")
             SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
 
         var sequence = ++_writeSequence;
