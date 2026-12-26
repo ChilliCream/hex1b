@@ -165,7 +165,12 @@ public sealed partial class Hex1bTerminal
         }
         var endColumn = _cursorX + graphemeWidth;
         if (graphemeWidth > 0 && endColumn <= rightMargin && _screenBuffer[_cursorY, endColumn].Character == "")
-            SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
+        {
+            ref readonly var head = ref _screenBuffer[_cursorY, endColumn - 1];
+            // Sixel cells can also have empty text. A continuation shares its grapheme head's write sequence.
+            if (head.Character is not (null or "" or " ") && head.Sequence == _screenBuffer[_cursorY, endColumn].Sequence)
+                SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
+        }
 
         var sequence = ++_writeSequence;
         var writtenAt = _outputTime;

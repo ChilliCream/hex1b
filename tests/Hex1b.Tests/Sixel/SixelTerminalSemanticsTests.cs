@@ -85,6 +85,32 @@ public class SixelTerminalSemanticsTests
     }
 
     [TestMethod]
+    public async Task TextWrittenBeforeGraphic_PreservesAdjacentGraphicCell()
+    {
+        var band = new SixelFixture(
+            "adjacent-red",
+            "A red band spanning two rows so its lower-left cell is not the origin.",
+            "q#1;2;100;0;0#1!2~"u8.ToArray());
+        await using var terminal = SixelTestTerminal.Create(cellMetrics: PixelCellMetrics());
+        var setup = "\x1b[2;1HA\x1b[1;2H"u8.ToArray().Concat(band.StandardBytes).ToArray();
+
+        await terminal.FeedAsync(setup, cancellationToken: TestContext.Current.CancellationToken);
+        await terminal.WaitForAsync(
+            snapshot => snapshot.ContainsSixelData(),
+            "Sixel next to existing text",
+            TestContext.Current.CancellationToken);
+        Assert.IsNotNull(terminal.Terminal.GetSixelDataAt(1, 1));
+
+        await terminal.FeedAsync("\x1b[2;1HX"u8.ToArray(), cancellationToken: TestContext.Current.CancellationToken);
+        await terminal.WaitForAsync(
+            snapshot => snapshot.ContainsText("X"),
+            "text overwritten next to Sixel",
+            TestContext.Current.CancellationToken);
+
+        Assert.IsNotNull(terminal.Terminal.GetSixelDataAt(1, 1));
+    }
+
+    [TestMethod]
     public async Task EraseDisplay_ClearsOverlappingGraphic()
     {
         await using var terminal = SixelTestTerminal.Create();
