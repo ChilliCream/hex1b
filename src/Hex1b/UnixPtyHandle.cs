@@ -34,6 +34,10 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     // program can write ahead of a busy terminal.
     private readonly byte[] _readBuffer = new byte[8 * 1024];
     private int _readCount;
+    // Bound the drain by bytes, not time: a paused consumer must not lose the child's tail.
+    // The budget exceeds the kernel PTY queues but cannot be replenished by descendants.
+    private const int PostExitDrainLimit = 1024 * 1024;
+    private int? _postExitBytesRemaining;
     private bool _readRegistered;
     private bool _readEnded;
     private volatile bool _readPaused;
@@ -43,6 +47,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     internal int MasterFileDescriptor => _masterFd;
     internal bool IsDisposedForPoller => _disposed;
     internal int PollFileDescriptor => _readPaused ? -1 : _masterFd;
+    internal bool IsDrainingAfterExit => _postExitBytesRemaining.HasValue;
 
     public UnixPtyHandle(TimeSpan? startupTimeout = null, int cellPixelWidth = 0, int cellPixelHeight = 0)
         : this(startupTimeout ?? UnixPtyStartupOptions.DefaultTimeout, TimeProvider.System,
@@ -271,7 +276,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
         return true;
     }
 
-    // Called by the poller thread for a descriptor that is ready. Returns false at end of output.
+    // Called by the poller with space in the read buffer. Returns false at end of output.
     internal bool ReadReadyFd(int expectedFd)
     {
         lock (_readLock)
@@ -279,42 +284,40 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
             if (_disposed || _masterFd != expectedFd)
                 return false;
 
+            var capacity = Math.Min(_readBuffer.Length - _readCount, _postExitBytesRemaining ?? int.MaxValue);
             nint bytesRead;
             do
             {
-                bytesRead = read(expectedFd, ref _readBuffer[_readCount], (nuint)(_readBuffer.Length - _readCount));
+                bytesRead = read(expectedFd, ref _readBuffer[_readCount], (nuint)capacity);
             } while (bytesRead < 0 && Marshal.GetLastPInvokeError() == 4); // EINTR
 
-            if (bytesRead <= 0)
+            // While the child is alive, a flush can invalidate a readable notification.
+            if (bytesRead < 0 && IsWouldBlock(Marshal.GetLastPInvokeError()) && _postExitBytesRemaining is null)
+                return true;
+
+            if (bytesRead > 0)
             {
-                EndOutput();
-                return false;
+                _readCount += (int)bytesRead;
+                _readPaused = _readCount == _readBuffer.Length;
+                _postExitBytesRemaining -= (int)bytesRead;
+                if (_postExitBytesRemaining != 0)
+                {
+                    NotifyReader();
+                    return true;
+                }
             }
 
-            _readCount += (int)bytesRead;
-            _readPaused = _readCount == _readBuffer.Length;
-            NotifyReader();
-            return true;
+            EndOutput();
+            return false;
         }
     }
 
-    // Called by the poller thread. Ends the output when the child is gone and nothing is left
-    // to read, even if a process that it started still holds the terminal open.
-    internal bool EndOutputIfChildExited(int expectedFd)
+    // Called by the poller thread. Reap even without a waiter: a descendant can keep the
+    // slave open, while the terminal waits for EOF before asking for the exit status.
+    internal void PollChildExitForRead()
     {
-        lock (_readLock)
-        {
-            if (!_disposed && IsChildRunning(_childPid))
-                return false;
-
-            // The child can write its last output and exit after the poller looked.
-            var pollFd = new PollFd { fd = expectedFd, events = POLLIN };
-            if (!_disposed && _masterFd == expectedFd && poll(ref pollFd, 1, 0) != 0)
-                return false;
-
-            EndOutput();
-            return true;
-        }
+        if (!IsDrainingAfterExit && TryPollExitNonBlocking())
+            _postExitBytesRemaining = PostExitDrainLimit;
     }
 
     internal void EndOutput()
@@ -516,11 +519,6 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
             UnixPtyPoller.Shared.Wake();
     }
     
-    private static bool IsChildRunning(int pid)
-    {
-        return pid > 0 && KillProcess(pid, 0) == 0;
-    }
-    
     public async Task<int> WaitForExitAsync(CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
@@ -654,19 +652,7 @@ internal sealed partial class UnixPtyHandle : IPtyHandle
     [LibraryImport("hex1binterop", EntryPoint = "hex1b_wait", SetLastError = true)]
     private static partial int pty_wait(int pid, int timeoutMs, out int status);
 
-    private const short POLLIN = 0x0001;
     private const short POLLOUT = 0x0004;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PollFd
-    {
-        public int fd;
-        public short events;
-        public short revents;
-    }
-
-    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
-    private static partial int poll(ref PollFd fds, nuint nfds, int timeoutMs);
 
     [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
     private static partial nint read(int fd, ref byte buf, nuint count);

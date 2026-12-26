@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -247,6 +248,112 @@ public class UnixPtyReadTests
     }
 
     [TestMethod]
+    public async Task ReadReadyFd_SlaveFlushAfterReadiness_KeepsPtyOpen()
+    {
+        if (!OperatingSystem.IsMacOS())
+            Assert.Inconclusive("Requires macOS, where slave output flush can empty the master's read queue.");
+
+        var handle = new UnixPtyHandle();
+        var process = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", "stty -echo; printf discarded; read line; printf '%s' \"$line\"; read line"],
+            workingDirectory: null, environment: null, inheritEnvironment: true,
+            initialWidth: 80, initialHeight: 24, ptyHandleFactory: _ => handle);
+        try
+        {
+            await process.StartAsync().WaitAsync(Deadline);
+            var fd = handle.MasterFileDescriptor;
+            var poll = new PollFd { Fd = fd, Events = 1 }; // POLLIN
+            Assert.AreEqual(1, Poll(ref poll, 1, (int)Deadline.TotalMilliseconds));
+            Assert.AreEqual(1, poll.ReturnedEvents);
+
+            var slaveName = new byte[256];
+            Assert.AreEqual(0, GetSlaveName(fd, slaveName, (nuint)slaveName.Length));
+            using (var slave = File.OpenHandle(Encoding.UTF8.GetString(slaveName, 0, Array.IndexOf(slaveName, (byte)0)),
+                access: FileAccess.ReadWrite))
+            {
+                Assert.AreEqual(0, Flush(slave, 2)); // macOS TCOFLUSH
+            }
+
+            // Reproduce the poll/read race without relying on thread timing. The stale
+            // notification must neither block nor end the stream before fresh output.
+            var staleRead = Task.Run(() => handle.ReadReadyFd(fd));
+            Assert.IsTrue(await staleRead.WaitAsync(TimeSpan.FromSeconds(2)));
+            var pending = process.ReadOutputAsync().AsTask();
+            Assert.IsFalse(pending.IsCompleted);
+            await WriteAsync(process, "fresh\n", CancellationToken.None);
+            await ReadExactAsync(process, "fresh", CancellationToken.None, pending);
+        }
+        finally
+        {
+            // A blocking implementation must be released before trying to dispose it.
+            process.Kill(9);
+            await DisposeAsync(process);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadOutputAsync_ExitedChildWithIdleDescendant_ReapsBeforeEofWithoutWaiter()
+    {
+        var process = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", "trap '' HUP; printf tail; sleep 6 & exit 23"]);
+        try
+        {
+            await process.StartAsync().WaitAsync(Deadline);
+            TestSeq.AreEqual("tail"u8.ToArray(),
+                await DrainAsync(process, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)));
+            // Match the terminal's ordering: wait for the child only after EOF.
+            Assert.AreEqual(23, await process.WaitForExitAsync().WaitAsync(Deadline));
+        }
+        finally
+        {
+            await DisposeAsync(process);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadOutputAsync_ExitedChildWithSustainedOutput_BoundsDrainWithoutDelayingOtherTerminal()
+    {
+        var noisy = new Hex1bTerminalChildProcess("/bin/sh",
+            ["-c", "trap '' HUP; stty -echo; printf ready; read line; printf tail; cat /dev/zero & exit 42"]);
+        var interactive = new Hex1bTerminalChildProcess("/bin/sh", ["-c", InteractiveScript]);
+        using var cancellation = new CancellationTokenSource(Deadline);
+        try
+        {
+            await noisy.StartAsync(cancellation.Token).WaitAsync(Deadline);
+            await interactive.StartAsync(cancellation.Token).WaitAsync(Deadline);
+            await ReadExactAsync(noisy, "ready", cancellation.Token);
+            await ReadExactAsync(interactive, "ready", cancellation.Token);
+            var exit = noisy.WaitForExitAsync(cancellation.Token);
+            await WriteAsync(noisy, "go\n", cancellation.Token);
+            var prefix = new StringBuilder();
+            while (prefix.Length < 4)
+            {
+                var bytes = await noisy.ReadOutputAsync().AsTask().WaitAsync(Deadline);
+                Assert.IsFalse(bytes.IsEmpty);
+                prefix.Append(Encoding.ASCII.GetString(bytes.Span[..Math.Min(4 - prefix.Length, bytes.Length)]));
+            }
+            Assert.AreEqual("tail", prefix.ToString());
+
+            // Slow consumption keeps output queued on the noisy PTY and exercises
+            // independent reads on the same poller while the drain is in progress.
+            var drain = DrainSustainedOutputAsync(noisy, cancellation.Token);
+            await WriteAsync(interactive, "probe\n", cancellation.Token);
+            await ReadExactAsync(interactive, "<probe>", cancellation.Token);
+            Assert.IsFalse(interactive.HasExited);
+            Assert.AreEqual(42, await exit.WaitAsync(Deadline));
+            await drain.WaitAsync(TimeSpan.FromSeconds(4));
+            await WriteAsync(interactive, "quit\n", cancellation.Token);
+            Assert.IsTrue((await interactive.ReadOutputAsync().AsTask().WaitAsync(Deadline)).IsEmpty);
+            Assert.AreEqual(0, await interactive.WaitForExitAsync().WaitAsync(Deadline));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await Task.WhenAll(DisposeAsync(noisy), DisposeAsync(interactive));
+        }
+    }
+
+    [TestMethod]
     public async Task ReadOutputAsync_ChildExitWhileItsProcessKeepsPrinting_ReturnsEof()
     {
         // The process stops by itself after at least 10 seconds, or when the terminal is closed.
@@ -411,6 +518,29 @@ public class UnixPtyReadTests
             output.Write(bytes.Span);
         }
     }
+
+    private static async Task DrainSustainedOutputAsync(Hex1bTerminalChildProcess process, CancellationToken ct)
+    {
+        while (!(await process.ReadOutputAsync().AsTask().WaitAsync(ct)).IsEmpty)
+            await Task.Delay(5, ct);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int Fd;
+        public short Events;
+        public short ReturnedEvents;
+    }
+
+    [DllImport("libc", EntryPoint = "poll", SetLastError = true)]
+    private static extern int Poll(ref PollFd fd, nuint count, int timeout);
+
+    [DllImport("libc", EntryPoint = "ptsname_r", SetLastError = true)]
+    private static extern int GetSlaveName(int fd, [Out] byte[] buffer, nuint count);
+
+    [DllImport("libc", EntryPoint = "tcflush", SetLastError = true)]
+    private static extern int Flush(SafeFileHandle fd, int queue);
 
     // Put potentially synchronous native operations on a worker so the watchdog
     // can fail independently even if cancellation cannot interrupt the syscall.

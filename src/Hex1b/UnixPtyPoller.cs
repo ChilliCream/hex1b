@@ -150,6 +150,7 @@ internal sealed partial class UnixPtyPoller
             int readCount;
             int exitCount;
             int orphanCount;
+            var drainingAfterExit = false;
 
             lock (_gate)
             {
@@ -163,12 +164,11 @@ internal sealed partial class UnixPtyPoller
                 readCount = 0;
                 foreach (var reader in _readers)
                 {
-                    // A handle with a full buffer is not polled, so the kernel holds its program back.
+                    // A full buffer supplies fd -1: poll ignores it, but we can still reap the child.
                     var fd = reader.PollFileDescriptor;
-                    if (fd < 0)
-                        continue;
                     readSnapshot[readCount++] = reader;
                     pollFds[readCount] = new PollFd { fd = fd, events = POLLIN };
+                    drainingAfterExit |= fd >= 0 && reader.IsDrainingAfterExit;
                 }
 
                 exitCount = _exitWatchers.Count;
@@ -192,7 +192,21 @@ internal sealed partial class UnixPtyPoller
                 _ => 100
             };
 
-            var pollResult = Poll(ref pollFds[0], (nuint)(readCount + 1), timeoutMs);
+            var nowTick = Environment.TickCount64;
+            if (readCount > 0 && nowTick - lastChildLivenessCheckTick >= 100)
+            {
+                lastChildLivenessCheckTick = nowTick;
+                // Check exit before polling so the readiness snapshot includes the child's last writes.
+                for (var i = 0; i < readCount; i++)
+                {
+                    var reader = readSnapshot[i];
+                    reader.PollChildExitForRead();
+                    drainingAfterExit |= pollFds[i + 1].fd >= 0 && reader.IsDrainingAfterExit;
+                }
+            }
+
+            // Drain queued bytes without waiting for descendants to produce more.
+            var pollResult = Poll(ref pollFds[0], (nuint)(readCount + 1), drainingAfterExit ? 0 : timeoutMs);
             if (pollResult < 0)
             {
                 var errno = Marshal.GetLastPInvokeError();
@@ -206,11 +220,6 @@ internal sealed partial class UnixPtyPoller
             if ((pollFds[0].revents & POLLIN) != 0)
                 DrainWakeupPipe();
 
-            var nowTick = Environment.TickCount64;
-            var checkChildLiveness = readCount > 0 && nowTick - lastChildLivenessCheckTick >= 100;
-            if (checkChildLiveness)
-                lastChildLivenessCheckTick = nowTick;
-
             for (var i = 0; i < readCount; i++)
             {
                 var owner = readSnapshot[i];
@@ -218,7 +227,15 @@ internal sealed partial class UnixPtyPoller
                 var fd = pollFds[i + 1].fd;
                 var revents = pollFds[i + 1].revents;
 
-                if ((revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+                if ((revents & POLLNVAL) != 0)
+                {
+                    owner.EndOutput();
+                    RemoveReader(owner);
+                    continue;
+                }
+
+                // After exit, probe even without POLLIN: a descendant can hold an empty slave open.
+                if (fd >= 0 && ((revents & (POLLIN | POLLHUP | POLLERR)) != 0 || owner.IsDrainingAfterExit))
                 {
                     var open = owner.ReadReadyFd(fd);
                     if (!open)
@@ -226,19 +243,6 @@ internal sealed partial class UnixPtyPoller
 
                     if ((!open || (revents & POLLHUP) != 0) && owner.TryPollExitNonBlocking())
                         RemoveExitWatcher(owner);
-
-                    // A process started by the child can print so often that every check finds output.
-                    if (open && checkChildLiveness && owner.EndOutputIfChildExited(fd))
-                        RemoveReader(owner);
-                }
-                else if ((revents & POLLNVAL) != 0)
-                {
-                    owner.EndOutput();
-                    RemoveReader(owner);
-                }
-                else if (checkChildLiveness && owner.EndOutputIfChildExited(fd))
-                {
-                    RemoveReader(owner);
                 }
             }
 

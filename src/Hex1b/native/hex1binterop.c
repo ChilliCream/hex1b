@@ -270,7 +270,10 @@ static int spawn_start(const char* path, const char** argv, int argc,
     master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master_fd < 0) goto failed;
     master_fd = above_stdio(master_fd);
+    /* Readiness can go stale if the slave flushes its output before read().
+       Keep the master nonblocking; writes also use partial-write/EAGAIN retries. */
     if (master_fd < 0 || fcntl(master_fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(master_fd, F_SETFL, O_NONBLOCK) < 0 ||
         grantpt(master_fd) < 0 || unlockpt(master_fd) < 0)
         goto failed;
     errno = 0;

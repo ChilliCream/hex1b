@@ -207,6 +207,61 @@ public class UnixPtyWriteResizeDisposeTests
 
     [TestMethod]
     [TestCategory("Unix")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WriteAsync_BackpressuredRealPty_ResumesOrCancels(bool cancelWrite)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+            Assert.Inconclusive("Requires a Unix PTY.");
+
+        var handle = new UnixPtyHandle();
+        var release = Path.Combine(Path.GetTempPath(), $"hex1b-pty-{Guid.NewGuid():N}");
+        var payload = Enumerable.Range(0, 65536).Select(i => (byte)(i % 251)).ToArray();
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await handle.StartAsync("/bin/sh", ["-c", "stty raw -echo; printf R; " +
+                "while [ ! -f \"$1\" ]; do sleep 0.01; done; head -c 65536", "fixture", release],
+                null, new() { ["PATH"] = "/usr/bin:/bin" }, 80, 24, CancellationToken.None).WaitAsync(Deadline);
+            var ready = await handle.ReadAsync(CancellationToken.None).AsTask().WaitAsync(Deadline);
+            TestSeq.AreEqual("R"u8.ToArray(), ready.ToArray());
+
+            // Check that the call itself returns while the slave is not reading.
+            var write = (await Task.Run(() => handle.WriteAsync(payload, cancellation.Token)).WaitAsync(Deadline)).AsTask();
+            Assert.IsFalse(write.IsCompleted);
+            if (cancelWrite)
+            {
+                cancellation.Cancel();
+                var ex = await Assert.ThrowsAsync<OperationCanceledException>(() => write.WaitAsync(Deadline));
+                Assert.AreEqual(cancellation.Token, ex.CancellationToken);
+            }
+            else
+            {
+                File.WriteAllText(release, "");
+                using var output = new MemoryStream();
+                while (true)
+                {
+                    var bytes = await handle.ReadAsync(CancellationToken.None).AsTask().WaitAsync(Deadline);
+                    if (bytes.IsEmpty)
+                        break;
+                    output.Write(bytes.Span);
+                    Assert.IsLessThanOrEqualTo(payload.Length, output.Length);
+                }
+                await write.WaitAsync(Deadline);
+                TestSeq.AreEqual(payload, output.ToArray());
+                Assert.AreEqual(0, await handle.WaitForExitAsync(CancellationToken.None).WaitAsync(Deadline));
+            }
+        }
+        finally
+        {
+            handle.Kill(9);
+            await handle.DisposeAsync().AsTask().WaitAsync(Deadline);
+            File.Delete(release);
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Unix")]
     [DataRow(0, 0)]
     [DataRow(10, 20)]
     public async Task StartAndResize_WithCellPixelSize_ReportTerminalSizeInPixels(int cellWidth, int cellHeight)
