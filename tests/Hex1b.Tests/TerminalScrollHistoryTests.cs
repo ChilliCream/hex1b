@@ -43,6 +43,26 @@ public class TerminalScrollHistoryTests
     }
 
     [TestMethod]
+    public async Task Scroll_ScrollbackCallbackResizes_ExpiresMarkAndAnchorForDiscardedText()
+    {
+        var resized = false;
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(new Hex1bAppWorkloadAdapter())
+            .WithHeadless().WithDimensions(8, 2).WithScrollback(1, args =>
+            {
+                if (resized)
+                    return;
+                resized = true;
+                args.Terminal.Resize(8, 3);
+            }).Build();
+
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b]133;A\aold\r\none\r\ntwo"));
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\r\n3\r\n4\r\n5\r\n6"));
+
+        Assert.IsTrue(resized);
+        Assert.AreEqual((0, 0), (terminal.CommandMarks.Count, terminal.TextAnchorCount));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Scroll_WithoutImages_AllocatesOnlyTheHistoryRow(bool markInHistory)

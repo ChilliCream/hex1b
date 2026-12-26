@@ -5643,8 +5643,14 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         var push = _scrollbackBuffer!.PushWithIdentity(
             cells, _width - cells.Length, blank, _width, timestamp, _screenBuffer.GetRendition(row), textRowId);
         RetainTextAnchorsInHistory(textRowId);
-        _scrollbackCallback?.Invoke(
-            new ScrollbackRowEventArgs(this, _screenBuffer.Row(row).ToArray(), _width, timestamp));
+        if (_scrollbackCallback is { } callback)
+        {
+            var screen = _screenBuffer;
+            callback(new ScrollbackRowEventArgs(this, screen.Row(row).ToArray(), _width, timestamp));
+            // A reentrant resize can remap anchors to a screen row the pending scroll will drop.
+            if (!ReferenceEquals(screen, _screenBuffer))
+                InvalidateTextAnchorRetention();
+        }
         return push.RowId;
     }
 
