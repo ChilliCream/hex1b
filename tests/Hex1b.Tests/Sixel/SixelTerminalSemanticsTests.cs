@@ -1,5 +1,6 @@
 using System.Text;
 using Hex1b.Sixel;
+using Hex1b.Theming;
 using Hex1b.Tokens;
 
 namespace Hex1b.Tests.Sixel;
@@ -108,6 +109,38 @@ public class SixelTerminalSemanticsTests
             TestContext.Current.CancellationToken);
 
         Assert.IsNotNull(terminal.Terminal.GetSixelDataAt(1, 1));
+    }
+
+    [TestMethod]
+    [DataRow("X", 1, DisplayName = "plain text")]
+    [DataRow("X\x1b[2b", 3, DisplayName = "repeat character")]
+    public async Task BulkPrint_BeforeCellsLeftByDeletedSixel_PreservesAdjacentCell(string output, int length)
+    {
+        var band = new SixelFixture(
+            "two-bands-red",
+            "The second band leaves colored cells behind when the first row is deleted.",
+            "q#1;2;100;0;0#1!3~-!3~"u8.ToArray());
+        await using var terminal = SixelTestTerminal.Create(width: 12, height: 4, cellMetrics: PixelCellMetrics());
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var setup = Encoding.ASCII.GetBytes($"\x1b[2;1H{new string('A', length)}\x1b[48;2;0;0;255m\x1b[1;{length + 1}H");
+        await terminal.FeedChunkAsync(setup.Concat(band.StandardBytes).ToArray(), cancellationToken);
+        await terminal.WaitForAsync(snapshot => snapshot.ContainsSixelData(), "Sixel before DL", cancellationToken);
+
+        await terminal.FeedChunkAsync("\x1b[0m\x1b[1;1H\x1b[M\x1b[1;1H"u8.ToArray(), cancellationToken);
+        await terminal.WaitForAsync(snapshot => !snapshot.ContainsSixelData(), "DL removes Sixel placement", cancellationToken);
+        using var before = terminal.Terminal.CreateSnapshot();
+        var adjacent = before.GetCell(length, 0);
+        Assert.AreEqual("", adjacent.Character);
+        Assert.AreEqual(Hex1bColor.FromRgb(0, 0, 255), adjacent.Background);
+
+        var expectedText = new string('X', length);
+        await terminal.FeedChunkAsync(Encoding.ASCII.GetBytes(output), cancellationToken);
+        await terminal.WaitForAsync(snapshot => snapshot.GetLine(0).StartsWith(expectedText, StringComparison.Ordinal),
+            "printed text", cancellationToken);
+
+        using var after = terminal.Terminal.CreateSnapshot();
+        Assert.AreEqual(adjacent.Background, after.GetCell(length, 0).Background);
+        Assert.AreEqual(adjacent.Character, after.GetCell(length, 0).Character);
     }
 
     [TestMethod]

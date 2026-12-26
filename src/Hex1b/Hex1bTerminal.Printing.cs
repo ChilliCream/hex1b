@@ -35,8 +35,7 @@ public sealed partial class Hex1bTerminal
             if ((_declrmm || row[_cursorX + count - 1].Character == "") && --count == 0)
                 continue;
             var end = _cursorX + count;
-            // The stored continuation, not the head's measured width, tells us which cell would be orphaned.
-            if (end <= right && row[end].Character == "")
+            if (end <= right && IsGraphemeContinuation(in row[end - 1], in row[end]))
                 SetCell(_cursorY, end, TerminalCell.Empty);
 
             var writtenAt = _outputTime;
@@ -65,6 +64,10 @@ public sealed partial class Hex1bTerminal
         }
         return true;
     }
+
+    // The stored sequence handles adjusted grapheme widths and distinguishes empty Sixel cells.
+    private static bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
+        next.Character == "" && head.Character is not (null or "" or " ") && head.Sequence == next.Sequence;
 
     private int PrintRightMargin(int row, int column) =>
         _declrmm && column >= _marginLeft && column <= _marginRight
@@ -164,11 +167,10 @@ public sealed partial class Hex1bTerminal
                 SetCell(_cursorY, _cursorX - 1, TerminalCell.Empty, impacts);
         }
         var endColumn = _cursorX + graphemeWidth;
-        if (graphemeWidth > 0 && endColumn <= rightMargin && _screenBuffer[_cursorY, endColumn].Character == "")
+        if (graphemeWidth > 0 && endColumn <= rightMargin)
         {
-            ref readonly var head = ref _screenBuffer[_cursorY, endColumn - 1];
-            // Sixel cells can also have empty text. A continuation shares its grapheme head's write sequence.
-            if (head.Character is not (null or "" or " ") && head.Sequence == _screenBuffer[_cursorY, endColumn].Sequence)
+            var row = _screenBuffer.Row(_cursorY, endColumn + 1);
+            if (IsGraphemeContinuation(in row[endColumn - 1], in row[endColumn]))
                 SetCell(_cursorY, endColumn, TerminalCell.Empty, impacts);
         }
 
