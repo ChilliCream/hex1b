@@ -273,6 +273,7 @@ internal sealed class PackedScrollbackRow
             left.Attributes == right.Attributes &&
             left.UnderlineStyle == right.UnderlineStyle &&
             left.IsWideWrapPadding == right.IsWideWrapPadding &&
+            left.IsPartOfWideGrapheme == right.IsPartOfWideGrapheme &&
             ReferenceEquals(left.TrackedHyperlink, right.TrackedHyperlink) &&
             IsSameColor(left.Foreground, right.Foreground) &&
             IsSameColor(left.Background, right.Background) &&

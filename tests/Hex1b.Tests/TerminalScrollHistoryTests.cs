@@ -1,4 +1,5 @@
 using System.Text;
+using Hex1b.Reflow;
 using Hex1b.Tokens;
 
 namespace Hex1b.Tests;
@@ -67,6 +68,42 @@ public class TerminalScrollHistoryTests
         Assert.IsTrue(resized);
         Assert.IsFalse(snapshot.ContainsText("old"));
         Assert.AreEqual((0, 0), (terminal.CommandMarks.Count, terminal.TextAnchorCount));
+    }
+
+    [TestMethod]
+    [DataRow(true, "A", DisplayName = "Plain output on head")]
+    [DataRow(false, "A", DisplayName = "Plain output on continuation")]
+    [DataRow(true, "\u00e9", DisplayName = "Per-cell output on head")]
+    [DataRow(false, "\u00e9", DisplayName = "Per-cell output on continuation")]
+    [DataRow(true, "\x1b[b", DisplayName = "REP on head")]
+    [DataRow(false, "\x1b[b", DisplayName = "REP on continuation")]
+    public async Task Resize_WideGlyphRestoredFromHistory_ClearsOtherHalfOnOverwrite(bool overwriteHead, string output)
+    {
+        const string wide = "\u754c";
+        await using var terminal = Hex1bTerminal.CreateBuilder().WithWorkload(new Hex1bAppWorkloadAdapter())
+            .WithHeadless().WithDimensions(8, 3).WithReflow(KittyReflowStrategy.Instance).WithScrollback(10).Build();
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize($"x{wide}b\r\n1\r\n2\r\nA"));
+        Assert.AreEqual(1, terminal.ScrollbackCount);
+
+        terminal.Resize(8, 4);
+        using (var before = terminal.CreateSnapshot())
+        {
+            Assert.AreEqual(wide, before.GetCell(1, 0).Character);
+            Assert.AreEqual("", before.GetCell(2, 0).Character);
+        }
+
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[1;{(overwriteHead ? 2 : 3)}H"));
+        if (output == "A")
+            terminal.ApplyTokens([], plainOutput: "A"u8);
+        else
+            terminal.ApplyTokens(AnsiTokenizer.Tokenize(output));
+
+        using var after = terminal.CreateSnapshot();
+        var replacement = output == "\u00e9" ? "\u00e9" : "A";
+        Assert.AreEqual("x", after.GetCell(0, 0).Character);
+        Assert.AreEqual(overwriteHead ? replacement : " ", after.GetCell(1, 0).Character);
+        Assert.AreEqual(overwriteHead ? " " : replacement, after.GetCell(2, 0).Character);
+        Assert.AreEqual("b", after.GetCell(3, 0).Character);
     }
 
     [TestMethod]

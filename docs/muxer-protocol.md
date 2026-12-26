@@ -13,13 +13,13 @@ The Hex1b Muxer Protocol is a binary framing protocol for multiplexing terminal 
 > `StateSync`; producers and consumers must upgrade together.
 >
 > **Optional scrollback extension.** Retained-history transfer is negotiated
-> independently with `scrollbackHistoryVersion: 2`; the HMP1 version remains
-> `1`. It is backward compatible with peers that already implement the current
-> `ClientHello` / `StateSync` / mandatory `ActivityState` baseline. Missing
-> scrollback negotiation fields or a version-1 history request keep screen-only text replay.
-> Version 2 adds DEC row rendition; version-1 and version-2 peers do not exchange
-> history checkpoints with one another. This does not restore compatibility
-> with the older, pre-`ActivityState` protocol described above.
+> independently with `scrollbackHistoryVersion: 3`; the HMP1 version remains
+> `1`. Peers that already implement the current `ClientHello` / `StateSync` /
+> mandatory `ActivityState` baseline keep screen-only text replay when the
+> history versions do not match or either peer omits negotiation. History
+> version 2 added DEC row rendition; version 3 adds explicit wide-grapheme
+> cell geometry. This does not restore compatibility with the older,
+> pre-`ActivityState` protocol described above.
 > Retained OSC 133 command marks use a separate optional
 > `commandMarkHistoryVersion: 1` negotiation with the same compatibility rules.
 > Text history and command marks can fall back independently.
@@ -124,7 +124,7 @@ role hint, and an optional retained-history request.
 {
   "displayName": "aspire-cli",
   "defaultRole": "secondary",
-  "scrollbackHistoryVersion": 2,
+  "scrollbackHistoryVersion": 3,
   "scrollbackHistoryRows": 10000,
   "commandMarkHistoryVersion": 1
 }
@@ -141,10 +141,10 @@ role hint, and an optional retained-history request.
   the producer's PTY dims, `"secondary"` peers follow them. Both are fully
   interactive.
 - `scrollbackHistoryVersion` — Optional retained-history extension version.
-  Version `2` requests the binary checkpoint described below.
+  Version `3` requests the binary checkpoint described below.
 - `scrollbackHistoryRows` — Requested maximum number of physical history rows,
-  from 1 through 100,000 when requesting version `2`. Omit **both** history
-  fields to disable the extension; do not send a zero-row version-2 request.
+  from 1 through 100,000 when requesting version `3`. Omit **both** history
+  fields to disable the extension; do not send a zero-row version-3 request.
 - `commandMarkHistoryVersion` — Optional retained OSC 133 command-mark
   extension version, currently `1`. Omit it to disable the request. This is
   independent of scrollback negotiation; screen-backed marks can transfer even
@@ -174,7 +174,7 @@ Sent once by the server after it has received the client's `ClientHello`.
   "height": 24,
   "peerId": "p3a1b2c4",
   "primaryPeerId": null,
-  "scrollbackHistoryVersion": 2,
+  "scrollbackHistoryVersion": 3,
   "scrollbackHistoryRows": 10000,
   "commandMarkHistoryVersion": 1,
   "peers": [
@@ -195,8 +195,8 @@ Sent once by the server after it has received the client's `ClientHello`.
 - `peers` — Roster of *other* peers currently attached (excluding self), each
   with `peerId` and `displayName`.
 - `scrollbackHistoryVersion` / `scrollbackHistoryRows` — Present only when
-  history was negotiated: version `2` and an accepted positive row limit no
-  greater than the client's request. The server acknowledges only a version-2
+  history was negotiated: version `3` and an accepted positive row limit no
+  greater than the client's request. The server acknowledges only a version-3
   request when the producer has scrollback storage and history transfer is
   enabled. An absent acknowledgement means no scrollback transfer, even if the
   client requested history. No scrollback frames may be sent without negotiation.
@@ -418,7 +418,7 @@ After the history rows, read `CommandMarkState` if independently negotiated,
 then apply the complete checkpoint. Resume graphics replay, parser continuation,
 and normal live output in their existing order.
 
-#### Binary row format (extension version 2)
+#### Binary row format (extension version 3)
 
 All multibyte values are little-endian. Each row begins with:
 
@@ -433,9 +433,9 @@ Exactly `cellCount` cells follow, in column order. Each cell contains:
 
 | Field | Encoding |
 |-------|----------|
-| Grapheme/text | String as defined below; an empty string preserves a continuation cell |
+| Grapheme/text | String as defined below; an empty string may represent a continuation cell or a placeholder |
 | Attributes | uint16 `CellAttributes` flags |
-| Wide-wrap padding | byte, `0` or `1` |
+| Cell geometry | byte, bit 0 = wide-wrap padding, bit 1 = part of a wide grapheme; other bits must be zero |
 | Foreground | Color as defined below |
 | Background | Color as defined below |
 | Underline color | Color as defined below |
@@ -454,10 +454,14 @@ Palette identity and fallback RGB components are retained.
 Attribute bits 0..8 are bold, dim, italic, underline, blink, reverse, hidden,
 strikethrough, and overline, respectively; bit 10 is soft-wrap and bit 11 is
 protected. Bit 9 is retired; it and all other unknown bits are invalid.
+The wide-grapheme bit records which cells the producer wrote as part of a
+multi-cell grapheme, including its head and continuations. The receiver does
+not infer it from the text or from adjacent cells.
+
 Underline styles are none (`0`), single (`1`), double (`2`), curly (`3`),
 dotted (`4`), and dashed (`5`). Graphemes, empty continuation cells, soft-wrap
-metadata, wide-wrap padding, original row widths, palette colors, underline
-details, and hyperlinks survive transfer. These row frames do not transfer
+metadata, cell geometry, original row widths, palette colors, underline details,
+and hyperlinks survive transfer. These row frames do not transfer
 historical graphics or command-mark metadata. Retained OSC 133 command marks and
 raw parameters use the separate `CommandMarkState` extension below.
 Command text already visible in terminal cells remains ordinary text.
@@ -934,6 +938,8 @@ Future versions may add:
 
 ## Changelog
 
+- **(optional, HMP1 version unchanged)** Retained-text scrollback version `3`
+  records wide-grapheme cell geometry in `ScrollbackRows`.
 - **(optional, HMP1 version unchanged)** Negotiated `program-status-v1` with
   `ProgramStatusState (0x11)`. Transfers bounded, ordered OSC 7501 inventories
   atomically with attach/resync and carries byte-free live lifecycle changes
