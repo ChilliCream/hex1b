@@ -86,29 +86,35 @@ public class PlainOutputTests
     }
 
     [TestMethod]
-    [DataRow("xxx", "xxxy", DisplayName = "plain output")]
-    [DataRow("xx\u00e9", "xx\u00e9y", DisplayName = "general grapheme printing")]
-    [DataRow("x\x1b[2b", "xxxy", DisplayName = "repeat character")]
-    public async Task Output_OverWideHeadSplitByMarginScroll_KeepsOverwrittenText(string overwrite, string expected)
+    [DataRow("\u754c", 255, "", "x ", DisplayName = "CJK head, plain output")]
+    [DataRow("\u754c", 254, "\u00e9", "\u00e9 ", DisplayName = "CJK head, general grapheme printing")]
+    [DataRow("\u754c", 253, "\x1b[2b", "x ", DisplayName = "CJK head, repeat character")]
+    [DataRow("\u0E01\u0E33", 255, "", "x ", DisplayName = "adjusted-width head, plain output")]
+    [DataRow("\u0E01\u0E33", 256, "", "xx", DisplayName = "adjusted-width head, exact chunk boundary")]
+    [DataRow("\u0E01\u0E33", 257, "", "xx", DisplayName = "adjusted-width head, 256-byte split")]
+    [DataRow("\u0E01\u0E33", 254, "\u00e9", "\u00e9 ", DisplayName = "adjusted-width head, general grapheme printing")]
+    [DataRow("\u0E01\u0E33", 253, "\x1b[2b", "x ", DisplayName = "adjusted-width head, repeat character")]
+    public async Task Output_OverWideHeadSplitByMarginScroll_KeepsOverwrittenText(
+        string grapheme, int asciiLength, string suffix, string expected)
     {
-        await using var observed = new ObservedTerminal(width: 12, height: 4);
-        // Scroll only columns 4 through 12, leaving the head of 界 next to the continuation of 文.
-        const string setup = "  \u754c\r\n  \u6587\x1b[?69h\x1b[4;12s\x1b[1S\x1b[?69l\x1b[H";
+        await using var observed = new ObservedTerminal(width: 80, height: 5);
+        // Scroll the continuation in column 16 up from row 5 without moving the head in column 15.
+        var setup = $"\x1b[4;15H{grapheme}\x1b[5;15H{grapheme}\x1b[4;5r\x1b[?69h\x1b[16;80s\x1b[1S\x1b[?69l\x1b[r\x1b[H";
         await observed.WriteAsync(Encoding.UTF8.GetBytes(setup));
         using (var before = observed.Terminal.CreateSnapshot())
         {
-            var head = before.GetCell(2, 0);
-            var continuation = before.GetCell(3, 0);
-            Assert.AreEqual("\u754c", head.Character);
+            var head = before.GetCell(14, 3);
+            var continuation = before.GetCell(15, 3);
+            Assert.AreEqual(grapheme, head.Character);
             Assert.AreEqual("", continuation.Character);
             Assert.AreNotEqual(head.Sequence, continuation.Sequence);
         }
 
-        await observed.WriteAsync(Encoding.UTF8.GetBytes(overwrite));
-        await observed.WriteAsync("y"u8.ToArray());
+        await observed.WriteAsync(Encoding.UTF8.GetBytes(new string('x', asciiLength) + suffix));
 
         using var after = observed.Terminal.CreateSnapshot();
-        Assert.StartsWith(expected, after.GetLine(0));
+        Assert.AreEqual(expected[..1], after.GetCell(14, 3).Character);
+        Assert.AreEqual(expected[1..], after.GetCell(15, 3).Character);
     }
 
     [TestMethod]

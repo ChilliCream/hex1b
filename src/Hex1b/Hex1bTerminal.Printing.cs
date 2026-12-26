@@ -65,11 +65,11 @@ public sealed partial class Hex1bTerminal
         return true;
     }
 
-    // Matching sequences handle adjusted widths. A margin scroll can leave a wide head
-    // beside a continuation from a different glyph, so also check the head's measured width.
-    private static bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
+    // A margin scroll can leave a wide head beside a continuation from a different write.
+    private bool IsGraphemeContinuation(in TerminalCell head, in TerminalCell next) =>
         next.Character == "" && head.Character is not (null or "" or " ") &&
-        (head.Sequence == next.Sequence || DisplayWidth.GetGraphemeWidth(head.Character) > 1);
+        (head.Sequence == next.Sequence ||
+            AdjustGraphemeWidth(head.Character, DisplayWidth.GetGraphemeWidth(head.Character)) > 1);
 
     private int PrintRightMargin(int row, int column) =>
         _declrmm && column >= _marginLeft && column <= _marginRight
