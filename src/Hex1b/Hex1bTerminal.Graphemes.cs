@@ -49,7 +49,10 @@ public sealed partial class Hex1bTerminal
         if (width != oldWidth)
         {
             for (var offset = width; offset < oldWidth && x + offset <= right; offset++)
-                SetCell(y, x + offset, TerminalCell.Empty, impacts);
+            {
+                if (offset == 0 || IsGraphemeContinuation(in source, in _screenBuffer[y, x + offset]))
+                    SetCell(y, x + offset, TerminalCell.Empty, impacts);
+            }
             // Widening can overwrite the head of a neighboring wide glyph.
             var end = x + width;
             if (end <= right && IsGraphemeContinuation(in _screenBuffer[y, end - 1], in _screenBuffer[y, end]))

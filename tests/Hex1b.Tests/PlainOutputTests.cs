@@ -219,6 +219,46 @@ public class PlainOutputTests
     }
 
     [TestMethod]
+    [DataRow(true, "", DisplayName = "preserves deleted Sixel placeholder")]
+    [DataRow(false, " ", DisplayName = "clears CJK continuation")]
+    public async Task Output_ShrinkWideGraphemeAfterMarginScroll_OnlyClearsGraphemeContinuation(
+        bool sixelPlaceholder, string expected)
+    {
+        var blue = Hex1bColor.FromRgb(0, 0, 255);
+        await using var observed = new ObservedTerminal(width: 80, height: 5);
+        if (sixelPlaceholder)
+        {
+            observed.Terminal.SetSixelCellMetrics(new SixelCellMetrics(
+                1, 6, SixelCellMetricsSource.Direct, SixelCellMetricsReliability.Authoritative));
+            await observed.WriteAsync("\x1b[48;2;0;0;255m\x1b[1;16H\x1bPq#1;2;100;0;0#1!3~-!3~\x1b\\"u8.ToArray());
+            Assert.IsNotNull(observed.Terminal.GetSixelDataAt(15, 1));
+            await observed.WriteAsync("\x1b[1;1H\x1b[M"u8.ToArray());
+            Assert.AreEqual(0, observed.Terminal.SixelPlacementCount);
+        }
+        else
+        {
+            await observed.WriteAsync("\x1b[48;2;0;0;255m\x1b[1;15H\u754c"u8.ToArray());
+        }
+
+        await observed.WriteAsync("\x1b[0m\x1b[2;15H\u2614"u8.ToArray());
+        // Scroll column 16 down over the umbrella's tail, leaving its head outside the margins.
+        await observed.WriteAsync("\x1b[1;2r\x1b[?69h\x1b[16;80s\x1b[1T\x1b[?69l\x1b[r"u8.ToArray());
+        using (var before = observed.Terminal.CreateSnapshot())
+        {
+            Assert.AreEqual("\u2614", before.GetCell(14, 1).Character);
+            Assert.AreEqual("", before.GetCell(15, 1).Character);
+            Assert.AreEqual(blue, before.GetCell(15, 1).Background);
+        }
+
+        await observed.WriteAsync("\uFE0E"u8.ToArray());
+
+        using var after = observed.Terminal.CreateSnapshot();
+        Assert.AreEqual("\u2614\uFE0E", after.GetCell(14, 1).Character);
+        Assert.AreEqual(expected, after.GetCell(15, 1).Character);
+        Assert.AreEqual(sixelPlaceholder ? blue : (Hex1bColor?)null, after.GetCell(15, 1).Background);
+    }
+
+    [TestMethod]
     public async Task Output_PlainStartOfChunk_IsAppliedAndCapturedWithTheRest()
     {
         const string output = "one\r\ntwo\r\n\x1b[31mred";
