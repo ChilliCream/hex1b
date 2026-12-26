@@ -205,6 +205,34 @@ public class DcsByteStreamParserTests
     }
 
     [TestMethod]
+    public void Process_TextRunsAroundDiscardedPayload_BoundsAllocationAndPreservesFrameOffsets()
+    {
+        const int payloadSize = 1024 * 1024;
+        ReadOnlySpan<byte> prefix = "A\x1bPq@\x1b\\B\x1bPq"u8;
+        ReadOnlySpan<byte> suffix = "\x1b\\X"u8;
+        var bytes = new byte[prefix.Length + payloadSize + suffix.Length];
+        prefix.CopyTo(bytes);
+        bytes.AsSpan(prefix.Length, payloadSize).Fill((byte)'~');
+        suffix.CopyTo(bytes.AsSpan(prefix.Length + payloadSize));
+
+        // Warm the parser and its text joining path before measuring allocations.
+        var parser = new DcsByteStreamParser(retentionLimit: 32);
+        _ = parser.Process("A\x1bPq@\x1b\\B"u8);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+
+        var batch = parser.Process(bytes);
+
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.IsLessThan(128 * 1024, allocated);
+        Assert.AreEqual("ABX", Encoding.ASCII.GetString(batch.TextBytes));
+        TestSeq.AreEqual(new[] { 1, 2 }, batch.Frames.Select(boundary => boundary.TextByteOffset));
+        Assert.IsFalse(batch.Frames[0].Frame.RetentionLimitExceeded);
+        Assert.IsTrue(batch.Frames[1].Frame.RetentionLimitExceeded);
+        Assert.AreEqual(32, batch.Frames[1].Frame.RetainedContent.Length);
+        Assert.AreEqual(payloadSize + 1L, batch.Frames[1].Frame.ByteCount);
+    }
+
+    [TestMethod]
     public void Complete_OpenDcs_ReportsUnterminatedWithoutDispatchingSixel()
     {
         var parser = new DcsByteStreamParser();

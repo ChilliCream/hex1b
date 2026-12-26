@@ -102,11 +102,7 @@ internal sealed class DcsByteStreamParser
                         var textLength = ScanGroundText(data[index..]);
                         if (textLength > 0)
                         {
-                            text = AppendText(
-                                text,
-                                data.Slice(index, textLength),
-                                data.Length - index,
-                                ref buffer);
+                            text = AppendText(text, data.Slice(index, textLength), ref buffer);
                             index += textLength - 1;
                         }
                         else if (value == 0x1b)
@@ -539,7 +535,6 @@ internal sealed class DcsByteStreamParser
     private static ReadOnlySpan<byte> AppendText(
         ReadOnlySpan<byte> text,
         ReadOnlySpan<byte> run,
-        int maximumRemainingLength,
         scoped ref byte[]? buffer)
     {
         if (text.IsEmpty)
@@ -547,14 +542,16 @@ internal sealed class DcsByteStreamParser
             return run;
         }
 
-        if (buffer is null)
+        var length = text.Length + run.Length;
+        if (buffer is null || buffer.Length < length)
         {
-            buffer = new byte[text.Length + maximumRemainingLength];
+            var doubled = buffer is null ? 0 : (int)Math.Min((long)buffer.Length * 2, Array.MaxLength);
+            buffer = new byte[Math.Max(length, doubled)];
             text.CopyTo(buffer);
         }
 
         run.CopyTo(buffer.AsSpan(text.Length));
-        return buffer.AsSpan(0, text.Length + run.Length);
+        return buffer.AsSpan(0, length);
     }
 
     /// <summary>

@@ -139,7 +139,8 @@ internal static class AnsiTokenCache
         if (parameters.IsEmpty)
             return SgrToken.Reset;
 
-        if (parameters.Length > MaxParsedSgrLength)
+        // The range includes only ASCII digits, colon subparameters and semicolon separators.
+        if (parameters.Length > MaxParsedSgrLength || parameters.ContainsAnyExceptInRange('0', ';'))
             return new SgrToken(parameters.ToString());
 
         var hash = HashChars(parameters);
@@ -212,9 +213,19 @@ internal static class AnsiTokenCache
         if (token is null || token.Row != row || token.Column != column || !parameters.SequenceEqual(token.OriginalParams))
         {
             token = new CursorPositionToken(row, column, parameters.ToString());
-            s_cursorPositions[index] = token;
+            if (IsCursorPositionSyntax(parameters))
+                s_cursorPositions[index] = token;
         }
         return token;
+    }
+
+    private static bool IsCursorPositionSyntax(ReadOnlySpan<char> parameters)
+    {
+        var separator = parameters.IndexOf(';');
+        return separator < 0
+            ? !parameters.ContainsAnyExceptInRange('0', '9')
+            : !parameters[..separator].ContainsAnyExceptInRange('0', '9') &&
+              !parameters[(separator + 1)..].ContainsAnyExceptInRange('0', '9');
     }
 
     /// <summary>

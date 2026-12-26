@@ -261,6 +261,22 @@ public class AnsiTokenizerTests
         Assert.AreEqual("38;2;255;128;64", sgrToken.Parameters);
     }
 
+    [TestMethod]
+    [DoNotParallelize]
+    [DataRow("密碼;31")]
+    [DataRow("31$;1")]
+    public void Tokenize_MalformedSgrParameters_PreservesParametersWithoutCaching(string parameters)
+    {
+        var input = $"\x1b[{parameters}m";
+        _ = AnsiTokenizer.Tokenize(input); // A repeat can populate the parsed SGR cache.
+        var first = TestSeq.Single(AnsiTokenizer.Tokenize(input));
+        var second = TestSeq.Single(AnsiTokenizer.Tokenize(input));
+
+        Assert.AreEqual(new SgrToken(parameters), first);
+        Assert.AreEqual(first, second);
+        Assert.AreNotSame(first, second);
+    }
+
     #endregion
 
     #region Cursor Position Tests
@@ -307,6 +323,23 @@ public class AnsiTokenizerTests
         var posToken = TestSeq.IsType<CursorPositionToken>(token);
         Assert.AreEqual(10, posToken.Row);
         Assert.AreEqual(20, posToken.Column);
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    [DataRow("密碼123", 1, 1)]
+    [DataRow("2:3", 1, 1)]
+    [DataRow("1;2;3", 1, 2)]
+    public void Tokenize_MalformedCursorPosition_PreservesParametersWithoutCaching(
+        string parameters, int row, int column)
+    {
+        var input = $"\x1b[{parameters}H";
+        var first = TestSeq.Single(AnsiTokenizer.Tokenize(input));
+        var second = TestSeq.Single(AnsiTokenizer.Tokenize(input));
+
+        Assert.AreEqual(new CursorPositionToken(row, column, parameters), first);
+        Assert.AreEqual(first, second);
+        Assert.AreNotSame(first, second);
     }
 
     #endregion
