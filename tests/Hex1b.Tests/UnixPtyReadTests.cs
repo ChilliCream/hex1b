@@ -248,14 +248,17 @@ public class UnixPtyReadTests
     }
 
     [TestMethod]
-    public async Task ReadReadyFd_SlaveFlushAfterReadiness_KeepsPtyOpen()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ReadReadyFd_SlaveFlushAfterReadiness_KeepsPtyOpen(bool useCtrlC)
     {
         if (!OperatingSystem.IsMacOS())
             Assert.Inconclusive("Requires macOS, where slave output flush can empty the master's read queue.");
 
         var handle = new UnixPtyHandle();
         var process = new Hex1bTerminalChildProcess("/bin/sh",
-            ["-c", "stty -echo; printf discarded; read line; printf '%s' \"$line\"; read line"],
+            ["-c", "trap ':' INT; stty -echo isig -noflsh intr '^C'; printf discarded; " +
+                "while :; do if IFS= read -r line; then printf '%s' \"$line\"; fi; done"],
             workingDirectory: null, environment: null, inheritEnvironment: true,
             initialWidth: 80, initialHeight: 24, ptyHandleFactory: _ => handle);
         try
@@ -266,11 +269,16 @@ public class UnixPtyReadTests
             Assert.AreEqual(1, Poll(ref poll, 1, (int)Deadline.TotalMilliseconds));
             Assert.AreEqual(1, poll.ReturnedEvents);
 
-            var slaveName = new byte[256];
-            Assert.AreEqual(0, GetSlaveName(fd, slaveName, (nuint)slaveName.Length));
-            using (var slave = File.OpenHandle(Encoding.UTF8.GetString(slaveName, 0, Array.IndexOf(slaveName, (byte)0)),
-                access: FileAccess.ReadWrite))
+            if (useCtrlC)
             {
+                await WriteAsync(process, "\u0003", CancellationToken.None);
+            }
+            else
+            {
+                var slaveName = new byte[256];
+                Assert.AreEqual(0, GetSlaveName(fd, slaveName, (nuint)slaveName.Length));
+                using var slave = File.OpenHandle(Encoding.UTF8.GetString(slaveName, 0, Array.IndexOf(slaveName, (byte)0)),
+                    access: FileAccess.ReadWrite);
                 Assert.AreEqual(0, Flush(slave, 2)); // macOS TCOFLUSH
             }
 
