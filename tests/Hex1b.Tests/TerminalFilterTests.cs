@@ -234,7 +234,74 @@ public class TerminalFilterTests
         Assert.AreEqual("HelloRedWorld", snapshot.GetLine(0).TrimEnd());
     }
 
+    [TestMethod]
+    public async Task WorkloadFilter_KeepsTokenLists_LaterOutputLeavesThemUnchanged()
+    {
+        var filter = new TestWorkloadFilter();
+        var workload = new Hex1bAppWorkloadAdapter();
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(workload).WithHeadless().WithDimensions(80, 24)
+            .AddWorkloadFilter(filter).Build();
+
+        await WriteChunksAsync(workload, terminal, "end", "one", "\x1b[31mtwo", "end");
+
+        Assert.AreEqual("one", Hex1b.Tokens.AnsiTokenSerializer.Serialize(filter.OutputTokens[0]));
+        Assert.AreEqual("\x1b[31mtwo", Hex1b.Tokens.AnsiTokenSerializer.Serialize(filter.OutputTokens[1]));
+    }
+
+    [TestMethod]
+    public async Task PresentationFilter_KeepsAppliedTokens_LaterOutputLeavesThemUnchanged()
+    {
+        var filter = new TestPresentationFilter();
+        var workload = new Hex1bAppWorkloadAdapter();
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(workload).WithHeadless().WithDimensions(80, 24)
+            .AddPresentationFilter(filter).Build();
+
+        // Presentation filters run after a chunk is visible, so only the chunks before the last are certain.
+        await WriteChunksAsync(workload, terminal, "end", "one", "\x1b[31mtwo", "end");
+
+        Assert.AreEqual("one", Hex1b.Tokens.AnsiTokenSerializer.Serialize(
+            filter.OutputTokens[0].Select(applied => applied.Token)));
+        Assert.AreEqual("\x1b[31mtwo", Hex1b.Tokens.AnsiTokenSerializer.Serialize(
+            filter.OutputTokens[1].Select(applied => applied.Token)));
+    }
+
+    [TestMethod]
+    public async Task RawOutput_WithoutFilters_AppliesEveryChunkOnce()
+    {
+        var workload = new Hex1bAppWorkloadAdapter();
+        await using var terminal = Hex1bTerminal.CreateBuilder()
+            .WithWorkload(workload).WithHeadless().WithDimensions(80, 24).Build();
+
+        await WriteChunksAsync(workload, terminal, "one two end", "one", " t", "wo\x1b[3", "1m end");
+        using (var snapshot = terminal.CreateSnapshot())
+            Assert.AreEqual("one two end", snapshot.GetLine(0).TrimEnd());
+
+        // More tokens in one chunk than the terminal keeps room for.
+        var lines = string.Concat(Enumerable.Repeat("a\r\n", 4000));
+        await WriteChunksAsync(workload, terminal, "tail end", "\r\n" + lines, "tail", " end");
+        using (var snapshot = terminal.CreateSnapshot())
+        {
+            Assert.AreEqual("a", snapshot.GetLine(22).TrimEnd());
+            Assert.AreEqual("tail end", snapshot.GetLine(23).TrimEnd());
+        }
+    }
+
     // Test helpers
+
+    // Writes the chunks as separate reads and waits until the text of the last one is visible.
+    private static async Task WriteChunksAsync(
+        Hex1bAppWorkloadAdapter workload, Hex1bTerminal terminal, string visibleText, params string[] chunks)
+    {
+        foreach (var chunk in chunks)
+            workload.Write(chunk);
+
+        await new Hex1bTerminalInputSequenceBuilder()
+            .WaitUntil(s => s.ContainsText(visibleText), TimeSpan.FromSeconds(5), "last chunk visible")
+            .Build()
+            .ApplyAsync(terminal, TestContext.Current.CancellationToken);
+    }
 
     private class TestWorkloadFilter : IHex1bTerminalWorkloadFilter
     {
@@ -243,6 +310,7 @@ public class TerminalFilterTests
         public int Width { get; private set; }
         public int Height { get; private set; }
         public List<string> OutputChunks { get; } = new();
+        public List<IReadOnlyList<Hex1b.Tokens.AnsiToken>> OutputTokens { get; } = new();
         public List<string> InputChunks { get; } = new();
         public int FrameCompleteCount { get; private set; }
         public List<(int Width, int Height)> Resizes { get; } = new();
@@ -257,6 +325,7 @@ public class TerminalFilterTests
 
         public ValueTask OnOutputAsync(IReadOnlyList<Hex1b.Tokens.AnsiToken> tokens, TimeSpan elapsed, CancellationToken ct = default)
         {
+            OutputTokens.Add(tokens);
             OutputChunks.Add(Hex1b.Tokens.AnsiTokenSerializer.Serialize(tokens));
             return ValueTask.CompletedTask;
         }
@@ -291,6 +360,7 @@ public class TerminalFilterTests
         public bool SessionStarted { get; private set; }
         public bool SessionEnded { get; private set; }
         public List<string> OutputChunks { get; } = new();
+        public List<IReadOnlyList<Hex1b.Tokens.AppliedToken>> OutputTokens { get; } = new();
         public List<string> InputChunks { get; } = new();
 
         public ValueTask OnSessionStartAsync(int width, int height, DateTimeOffset timestamp, CancellationToken ct = default)
@@ -301,6 +371,7 @@ public class TerminalFilterTests
 
         public ValueTask<IReadOnlyList<Hex1b.Tokens.AnsiToken>> OnOutputAsync(IReadOnlyList<Hex1b.Tokens.AppliedToken> appliedTokens, TimeSpan elapsed, CancellationToken ct = default)
         {
+            OutputTokens.Add(appliedTokens);
             var tokens = appliedTokens.Select(at => at.Token).ToList();
             OutputChunks.Add(Hex1b.Tokens.AnsiTokenSerializer.Serialize(tokens));
             return ValueTask.FromResult<IReadOnlyList<Hex1b.Tokens.AnsiToken>>(tokens);
