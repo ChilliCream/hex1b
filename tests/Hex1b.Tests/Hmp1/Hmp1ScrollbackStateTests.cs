@@ -227,6 +227,46 @@ public class Hmp1ScrollbackStateTests
     }
 
     [TestMethod]
+    [DataRow("", true)]
+    [DataRow("x", true)]
+    [DataRow("", false)]
+    [DataRow("x", false)]
+    public async Task LateAttach_WideGlyphRestoredByResize_ClearsOtherHalfOnOverwrite(string prefix, bool overwriteHead)
+    {
+        const string wide = "\u754c";
+        using var workload = new Hex1bAppWorkloadAdapter();
+        await using var server = new Hmp1PresentationAdapter(8, 3);
+        await using var producer = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
+            .WithPresentation(server).WithDimensions(8, 3).WithScrollback(10).Build();
+        producer.ApplyTokens(AnsiTokenizer.Tokenize(prefix + wide + "b\r\n1\r\n2\r\nREADY"));
+        var connection = await ConnectAsync(server);
+        await using var handle = connection.Handle;
+        await using var client = connection.Client;
+        await using var mirror = Hex1bTerminal.CreateBuilder().WithWorkload(client).WithHeadless()
+            .WithReflow(KittyReflowStrategy.Instance).WithScrollback(10).Build();
+        await WaitAsync(mirror, s => s.ContainsText("READY"));
+        Assert.AreEqual(1, mirror.ScrollbackCount);
+
+        mirror.Resize(8, 4);
+        var head = prefix.Length;
+        using (var before = mirror.CreateSnapshot())
+        {
+            Assert.AreEqual(wide, before.GetCell(head, 0).Character);
+            Assert.AreEqual("", before.GetCell(head + 1, 0).Character);
+        }
+
+        mirror.ApplyTokens(AnsiTokenizer.Tokenize($"\x1b[1;{head + (overwriteHead ? 1 : 2)}H"));
+        mirror.ApplyTokens([], plainOutput: "A"u8);
+
+        using var after = mirror.CreateSnapshot();
+        Assert.AreEqual(overwriteHead ? "A" : " ", after.GetCell(head, 0).Character);
+        Assert.AreEqual(overwriteHead ? " " : "A", after.GetCell(head + 1, 0).Character);
+        Assert.AreEqual("b", after.GetCell(head + 2, 0).Character);
+        if (head > 0)
+            Assert.AreEqual(prefix, after.GetCell(0, 0).Character);
+    }
+
+    [TestMethod]
     public async Task StateSync_RepeatedAndUnavailableCheckpoints_CommitAtomicallyAcrossRelay()
     {
         using var seedWorkload = new Hex1bAppWorkloadAdapter();

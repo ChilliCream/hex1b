@@ -80,6 +80,14 @@ internal static class Hmp1ScrollbackRowCodec
                 {
                     IsWideWrapPadding = padding != 0
                 };
+                // Infer standard wide pairs from the existing wire format, which has no wide-grapheme flag.
+                if (text.Length == 0 && padding == 0 && i > 0 &&
+                    cells[i - 1] is { IsWideWrapPadding: false } head &&
+                    DisplayWidth.GetGraphemeWidth(head.Character) > 1)
+                {
+                    cells[i - 1] = head with { IsPartOfWideGrapheme = true };
+                    cells[i] = cells[i] with { IsPartOfWideGrapheme = true };
+                }
                 if (hyperlink != 0)
                     links.Add(i, (ReadString(reader), ReadString(reader)));
             }
