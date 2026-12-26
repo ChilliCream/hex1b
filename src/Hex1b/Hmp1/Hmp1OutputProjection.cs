@@ -10,6 +10,15 @@ internal sealed class Hmp1OutputProjection
 {
     internal const int MaximumHeaderBytes = 64 * 1024;
 
+    // All other bytes keep the ground or string state, so runs of them need no per-byte work.
+    private static readonly SearchValues<byte> s_groundControls =
+        SearchValues.Create([0x1b, 0x90, 0x98, 0x9d, 0x9e, 0x9f, 0xc2]);
+    private static readonly SearchValues<byte> s_stringControls =
+        SearchValues.Create([0x07, 0x18, 0x1a, 0x1b, 0x9c]);
+    // The final bytes of a control sequence, and the controls that abort it.
+    private static readonly SearchValues<byte> s_csiEnds = SearchValues.Create(
+        "\x18\x1a\x1b@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"u8);
+
     private enum State { Ground, Escape, Utf8Control, Csi, OscProbe, ApcStart, KgpHeader, String, StringEscape }
     private enum StringKind { Osc, Dcs, Apc, Other }
 
@@ -25,22 +34,12 @@ internal sealed class Hmp1OutputProjection
     internal ReadOnlyMemory<byte> Process(ReadOnlySpan<byte> bytes)
     {
         var output = new ArrayBufferWriter<byte>(Math.Max(bytes.Length, 1));
-        foreach (var value in bytes)
-        {
-            var continuation = _utf8Remaining > 0 && value is >= 0x80 and <= 0xbf;
-            var stringTerminator = value == 0x9c && (!continuation || _previous == 0xc2);
-            ProcessByte(value, continuation, stringTerminator, output);
-            _utf8Remaining = continuation ? _utf8Remaining - 1 : value switch
-            {
-                >= 0xc2 and <= 0xdf => 1,
-                >= 0xe0 and <= 0xef => 2,
-                >= 0xf0 and <= 0xf4 => 3,
-                _ => 0,
-            };
-            _previous = value;
-        }
+        Advance(bytes, output);
         return output.WrittenMemory;
     }
+
+    // Leaves the same state as Process, so a later call can continue at any byte.
+    internal void Skip(ReadOnlySpan<byte> bytes) => Advance(bytes, output: null);
 
     internal void Reset()
     {
@@ -55,7 +54,114 @@ internal sealed class Hmp1OutputProjection
     internal static ReadOnlyMemory<byte> ProjectContinuation(ReadOnlySpan<byte> pending) =>
         new Hmp1OutputProjection().Process(pending);
 
-    private void ProcessByte(byte value, bool continuation, bool stringTerminator, ArrayBufferWriter<byte> output)
+    private void Advance(ReadOnlySpan<byte> bytes, ArrayBufferWriter<byte>? output)
+    {
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            var unchanged = _state switch
+            {
+                State.Ground => ScanGround(bytes[i..]),
+                State.String => ScanString(bytes[i..]),
+                _ => 0,
+            };
+            if (unchanged > 0)
+            {
+                if (!_discardString)
+                    output?.Write(bytes.Slice(i, unchanged));
+                i += unchanged;
+                if (i == bytes.Length)
+                    break;
+            }
+
+            var value = bytes[i];
+            var continuation = IsContinuation(value);
+            var stringTerminator = value == 0x9c && (!continuation || _previous == 0xc2);
+            ProcessByte(value, continuation, stringTerminator, output);
+            Track(value);
+        }
+    }
+
+    // Tracks and counts the leading bytes that the ground state emits unchanged.
+    private int ScanGround(ReadOnlySpan<byte> bytes)
+    {
+        var length = 0;
+        while (true)
+        {
+            var next = bytes[length..].IndexOfAny(s_groundControls);
+            if (next < 0)
+            {
+                TrackRun(bytes[length..]);
+                return bytes.Length;
+            }
+
+            TrackRun(bytes.Slice(length, next));
+            length += next;
+            var value = bytes[length];
+            if (value == 0x1b)
+            {
+                var sequence = MeasureNonQueryCsi(bytes[length..]);
+                if (sequence == 0)
+                    return length;
+                length += sequence;
+                Track(bytes[length - 1]);
+            }
+            else if (IsContinuation(value))
+            {
+                // Part of a character such as U+2550, not a C1 control.
+                Track(value);
+                length++;
+            }
+            else
+                return length;
+        }
+    }
+
+    private int ScanString(ReadOnlySpan<byte> bytes)
+    {
+        var length = bytes.IndexOfAny(s_stringControls);
+        if (length < 0)
+            length = bytes.Length;
+        TrackRun(bytes[..length]);
+        return length;
+    }
+
+    // Returns 0 when the sequence is unfinished, aborted, oversized, or possibly a query.
+    private static int MeasureNonQueryCsi(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 3 || bytes[1] != '[')
+            return 0;
+        var end = bytes[2..].IndexOfAny(s_csiEnds);
+        if (end < 0)
+            return 0;
+        var length = end + 3;
+        if (length > MaximumHeaderBytes ||
+            bytes[length - 1] is 0x18 or 0x1a or 0x1b or (byte)'c' or (byte)'t' or (byte)'n')
+            return 0;
+        return length;
+    }
+
+    private bool IsContinuation(byte value) => _utf8Remaining > 0 && value is >= 0x80 and <= 0xbf;
+
+    private void Track(byte value)
+    {
+        _utf8Remaining = IsContinuation(value) ? _utf8Remaining - 1 : value switch
+        {
+            >= 0xc2 and <= 0xdf => 1,
+            >= 0xe0 and <= 0xef => 2,
+            >= 0xf0 and <= 0xf4 => 3,
+            _ => 0,
+        };
+        _previous = value;
+    }
+
+    // At most three bytes can continue a character, so the last three bytes decide the state.
+    private void TrackRun(ReadOnlySpan<byte> bytes)
+    {
+        foreach (var value in bytes[Math.Max(bytes.Length - 3, 0)..])
+            Track(value);
+    }
+
+    private void ProcessByte(byte value, bool continuation, bool stringTerminator, ArrayBufferWriter<byte>? output)
     {
         switch (_state)
         {
@@ -252,7 +358,7 @@ internal sealed class Hmp1OutputProjection
         }
     }
 
-    private void EmitKgpHeader(ArrayBufferWriter<byte> output)
+    private void EmitKgpHeader(ArrayBufferWriter<byte>? output)
     {
         _stringKind = StringKind.Apc;
         var header = CollectionsMarshal.AsSpan(_pending);
@@ -268,7 +374,7 @@ internal sealed class Hmp1OutputProjection
             _pending.Clear();
             return;
         }
-        if (command.Quiet == KgpParsedCommand.QuietMode.SuppressAll)
+        if (output is null || command.Quiet == KgpParsedCommand.QuietMode.SuppressAll)
         {
             FlushPending(output);
             return;
@@ -302,14 +408,16 @@ internal sealed class Hmp1OutputProjection
         _pending.Add(value);
     }
 
-    private void FlushPending(ArrayBufferWriter<byte> output)
+    private void FlushPending(ArrayBufferWriter<byte>? output)
     {
-        output.Write(CollectionsMarshal.AsSpan(_pending));
+        output?.Write(CollectionsMarshal.AsSpan(_pending));
         _pending.Clear();
     }
 
-    private static void WriteByte(ArrayBufferWriter<byte> output, byte value)
+    private static void WriteByte(ArrayBufferWriter<byte>? output, byte value)
     {
+        if (output is null)
+            return;
         output.GetSpan(1)[0] = value;
         output.Advance(1);
     }

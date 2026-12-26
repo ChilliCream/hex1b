@@ -95,6 +95,78 @@ public class Hmp1OutputProjectionTests
             var seed = Hmp1OutputProjection.ProjectContinuation(bytes.AsSpan(0, split));
             var remainder = projection.Process(bytes.AsSpan(split));
             Assert.AreEqual(expected, Encoding.UTF8.GetString([.. seed.Span, .. remainder.Span]), $"Split {split}");
+
+            var skipped = new Hmp1OutputProjection();
+            skipped.Skip(bytes.AsSpan(0, split));
+            TestSeq.AreEqual(remainder.ToArray(), skipped.Process(bytes.AsSpan(split)).ToArray());
+        }
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    public void Process_RandomChunksAndSkips_MatchesOneByteAtATime(int seed)
+    {
+        byte[][] fragments =
+        [
+            .. new[]
+            {
+                "plain text", "\r\n", "\a", "\x1b", "\x1b[", "\x1b\\", "\x1b[0m", "\x1b[38;5;12m", "\x1b[4;8H",
+                "\x1b[c", "\x1b[18t", "\x1b[22t", "\x1b[12\x18", "\x1b]0;title\a", "\x1b]7501;?\a",
+                "\x1b]7501;?\x1b\\", "\x1b_Ga=q,i=1;AAAA\x1b\\", "\x1b_Ga=p,i=1;AAAA\x1b\\", "\x1bPq??\x1b\\",
+                "\u00a0", "\u00dc", "\u2550", "\u255d", "\U0001f31f", "\u009c",
+            }.Select(text => Encoding.UTF8.GetBytes(text)),
+            [0x90], [0x98], [0x9c], [0x9d], [0x9e], [0x9f], [0xc2], [0xe2], [0xe2, 0x95], [0xf0],
+        ];
+        var random = new Random(seed);
+        var bytes = Enumerable.Range(0, 5000)
+            .SelectMany(_ => fragments[random.Next(fragments.Length)]).ToArray();
+        var reference = new Hmp1OutputProjection();
+        var processed = new Hmp1OutputProjection();
+        var skipped = new Hmp1OutputProjection();
+        for (var offset = 0; offset < bytes.Length;)
+        {
+            var chunk = bytes.AsSpan(offset, Math.Min(random.Next(1, 80), bytes.Length - offset));
+            var expected = new List<byte>();
+            foreach (var value in chunk)
+                expected.AddRange(reference.Process([value]).ToArray());
+            TestSeq.AreEqual(expected.ToArray(), processed.Process(chunk).ToArray());
+            if (random.Next(2) == 0)
+                skipped.Skip(chunk);
+            else
+                TestSeq.AreEqual(expected.ToArray(), skipped.Process(chunk).ToArray());
+            offset += chunk.Length;
+        }
+    }
+
+    [TestMethod]
+    public void Process_C1BytesInsideCharacters_DoNotStartStrings()
+    {
+        // The UTF-8 forms contain 0x90, 0x98, 0x9d and 0x9f as continuation bytes.
+        const string text = "\u2550\u2558\u255d\U0001f31f\U0001f41d\u4f50";
+        var bytes = Encoding.UTF8.GetBytes(text + "\x1b[c" + text);
+        for (var split = 0; split <= bytes.Length; split++)
+        {
+            var projection = new Hmp1OutputProjection();
+            var first = projection.Process(bytes.AsSpan(0, split));
+            var second = projection.Process(bytes.AsSpan(split));
+            Assert.AreEqual(text + text, Encoding.UTF8.GetString([.. first.Span, .. second.Span]), $"Split {split}");
+        }
+    }
+
+    [TestMethod]
+    public void Process_C1ByteAfterCompleteCharacter_StartsString()
+    {
+        byte[] prefix = [0xe2, 0x95, 0x90, 0x90, (byte)'q', 0x1b, (byte)'[', (byte)'c', 0x9c];
+        byte[] bytes = [.. prefix, .. "\x1b[cDONE"u8];
+        byte[] expected = [.. prefix, .. "DONE"u8];
+        for (var split = 0; split <= bytes.Length; split++)
+        {
+            var projection = new Hmp1OutputProjection();
+            var first = projection.Process(bytes.AsSpan(0, split));
+            var second = projection.Process(bytes.AsSpan(split));
+            TestSeq.AreEqual(expected, (byte[])[.. first.Span, .. second.Span]);
         }
     }
 
@@ -141,6 +213,15 @@ public class Hmp1OutputProjectionTests
         _ = projection.Process("\x1b["u8);
         var header = Encoding.ASCII.GetBytes(new string('0', Hmp1OutputProjection.MaximumHeaderBytes));
         Assert.ThrowsExactly<InvalidDataException>(() => projection.Process(header));
+    }
+
+    [TestMethod]
+    public void Process_CompleteHeaderOneByteOverLimit_Throws()
+    {
+        var projection = new Hmp1OutputProjection();
+        var bytes = Encoding.ASCII.GetBytes("\x1b[" +
+            new string('0', Hmp1OutputProjection.MaximumHeaderBytes - 2) + "m");
+        Assert.ThrowsExactly<InvalidDataException>(() => projection.Process(bytes));
     }
 
     [TestMethod]
