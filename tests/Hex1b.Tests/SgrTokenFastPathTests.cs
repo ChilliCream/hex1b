@@ -34,6 +34,54 @@ public class SgrTokenFastPathTests
     }
 
     [TestMethod]
+    public void Tokenize_RepeatedSgr_ReusesTokens()
+    {
+        var text = string.Concat(Enumerable.Repeat("\x1b[1;4;38;5;201m", 100));
+
+        var tokens = AnsiTokenizer.Tokenize(text);
+
+        Assert.HasCount(100, tokens);
+        foreach (var token in tokens)
+            Assert.AreEqual("1;4;38;5;201", TestSeq.IsType<SgrToken>(token).Parameters);
+        // Tests that run in parallel share the slots, so leave room for a replaced token.
+        var instances = new HashSet<object>(tokens, ReferenceEqualityComparer.Instance);
+        Assert.IsTrue(instances.Count < 10, $"Expected reused tokens, but found {instances.Count} instances.");
+    }
+
+    [TestMethod]
+    public void Tokenize_MoreSgrCodesThanSlotsOnManyThreads_KeepsParameters()
+    {
+        // Far more codes than the cache has slots, so codes replace each other all the time.
+        var codes = Enumerable.Range(0, 5_000)
+            .Select(i => $"38;2;{i % 256};{i / 256};7")
+            .ToArray();
+        // Each code comes twice in a row, which is what lets it replace another token.
+        var text = string.Concat(codes.Select(code => $"\x1b[{code}m\x1b[{code}m"));
+
+        Parallel.For(0, 8, _ =>
+        {
+            var tokens = AnsiTokenizer.Tokenize(text);
+            Assert.HasCount(codes.Length * 2, tokens);
+            for (var i = 0; i < tokens.Count; i++)
+                Assert.AreEqual(codes[i / 2], ((SgrToken)tokens[i]).Parameters);
+        });
+    }
+
+    [TestMethod]
+    public void Tokenize_SgrLongerThanCachedLength_KeepsParameters()
+    {
+        for (var length = 38; length <= 42; length++)
+        {
+            var parameters = new string('1', length);
+            for (var i = 0; i < 3; i++)
+            {
+                var token = TestSeq.Single(AnsiTokenizer.Tokenize($"\x1b[{parameters}m"));
+                Assert.AreEqual(parameters, TestSeq.IsType<SgrToken>(token).Parameters);
+            }
+        }
+    }
+
+    [TestMethod]
     public void SgrToken_EqualityIgnoresPreformattedBytes()
     {
         var plain = new SgrToken("31");
