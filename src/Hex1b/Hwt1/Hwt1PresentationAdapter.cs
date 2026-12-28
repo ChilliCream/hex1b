@@ -458,7 +458,7 @@ public sealed class Hwt1PresentationAdapter :
 
     /// <summary>Processes one complete UTF-8 HWT1 client JSON message.</summary>
     /// <param name="utf8Json">An acknowledgement, resync, resize, requestPrimary, input, paste, key, mouse,
-    /// viewport, marker, selection, copy, or colorEncoding message, at most 64 KiB.</param>
+    /// viewport, marker, selection, find, copy, or colorEncoding message, at most 64 KiB.</param>
     /// <param name="cancellationToken">Cancels processing and workload input writes.</param>
     /// <returns>A task that completes when the message has been handled.</returns>
     /// <remarks>
@@ -589,6 +589,7 @@ public sealed class Hwt1PresentationAdapter :
                 break;
             case "viewport":
             case "selection":
+            case "find":
             case "copy":
             case "marker":
                 terminal.HandleBrowserHistoryMessage(_view, command);

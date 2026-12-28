@@ -111,7 +111,7 @@ There are two directions:
 * **Server → client:** one binary state frame, defined below.
 * **Client → server:** one UTF-8 JSON object with a case-sensitive `type`, one of
   `ack`, `resync`, `resize`, `requestPrimary`, `input`, `paste`, `key`, `mouse`,
-  `viewport`, `selection`, or `copy`.
+  `viewport`, `selection`, `find`, or `copy`.
 
 There is no hello, capability exchange, negotiated version, retained-session
 handshake, heartbeat, or close message inside HWT1. Viewport/selection/copy
@@ -379,6 +379,7 @@ derived from this metadata, not an additional wire event.
 | `rowIds` | array of decimal strings | One unique positive signed-64-bit identity per displayed row, ordered top to bottom. |
 | `requestId` | integer | Last applied inspection request identifier. |
 | `selection` | object | Complete selection result, described below. |
+| `find` | object or null | Last search result: `requestId`, zero-based `index` (−1 when empty), and `count`. |
 | `copy` | object or null | Most recent correlated copy result, or null. |
 
 `selection` contains `requestId`, `status` (`none`, `valid`, or `invalidated`),
@@ -958,10 +959,10 @@ and leaves `primaryId` null until an explicit claim. Primary controls geometry,
 not input: all connected HMP1 peers may send input. A client's `readOnly` option
 only suppresses its local input capture and is not server authorization.
 
-### 6.5. Text viewport, selection, and copy
+### 6.5. Text viewport, selection, find, and copy
 
 Inspection commands use one monotonically increasing positive safe-integer
-`requestId` sequence per connection, shared across `viewport`, `selection`, and
+`requestId` sequence per connection, shared across `viewport`, `selection`, `find`, and
 `copy`. This sequence is independent of HWT1 frame revisions. Results can be
 coalesced into a later frame, so receivers compare identifiers rather than
 assuming one response per pointer event.
@@ -999,6 +1000,16 @@ Modes are `character`, `word`, `line`, and `rectangle`. `line` selects whole
 logical lines, traversing soft wraps. An `extend` action uses the same
 generation/row/column coordinates while retaining the existing anchor and mode.
 The browser does not derive identities from row offsets or parse ANSI.
+
+Search the screen and retained history for literal text (1 to 1024 UTF-16 units):
+
+```json
+{"type":"find","requestId":7,"text":"error","direction":"next"}
+```
+
+The server ignores case and joins soft-wrapped rows. `next` and `previous`
+select a match, scroll it into view, and wrap at either end. Read the result
+from `history.find` with the matching `requestId`. A miss clears the selection.
 
 Resolve the current selection for an explicit copy operation:
 

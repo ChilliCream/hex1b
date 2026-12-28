@@ -14,6 +14,7 @@ export class HistoryState {
   #pendingMode: SelectionMode = "character";
   #pendingAction = "clear";
   #pendingCopy: PendingCopy | undefined;
+  #pendingFind: PendingFind | undefined;
   #deferredEndpoint: TerminalPoint | undefined;
 
   constructor(send: (command: TerminalCommand) => void, change: () => void = () => {}) {
@@ -23,7 +24,7 @@ export class HistoryState {
 
   get viewport(): HistoryViewport {
     if (!this.#history) return { available: false, following: true, pending: false };
-    const { selection, copy, markers, markerResult, markerPage, viewportError, ...viewport } = this.#history;
+    const { selection, copy, markers, markerResult, markerPage, viewportError, find, ...viewport } = this.#history;
     return { ...viewport, rowIds: [...viewport.rowIds], available: true, revision: this.#revision,
       ...(viewportError && viewport.requestId >= this.#viewportRequest ? { navigationError: viewportError } : {}),
       pending: viewport.requestId < this.#viewportRequest };
@@ -66,6 +67,8 @@ export class HistoryState {
         pending.resolve(history.copy.text);
       }
     }
+    if (history?.find && history.find.requestId === this.#pendingFind?.requestId)
+      this.#resolveFind({ index: history.find.index, count: history.find.count });
     if (this.#deferredEndpoint && !this.viewport.pending) {
       const point = this.#deferredEndpoint;
       this.#deferredEndpoint = undefined;
@@ -162,6 +165,26 @@ export class HistoryState {
     this.#change();
   }
 
+  find(text: string, direction: TerminalFindDirection): Promise<TerminalFindResult | undefined> {
+    this.#requireHistory();
+    if (typeof text !== "string" || text.length < 1 || text.length > 1024)
+      throw new RangeError("Find text must have 1-1024 UTF-16 units");
+    this.#deferredEndpoint = undefined;
+    this.#resolveFind(undefined);
+    const requestId = this.#selectionChanged("character");
+    this.#viewportRequest = requestId;
+    const { promise, resolve } = Promise.withResolvers<TerminalFindResult | undefined>();
+    this.#pendingFind = { requestId, resolve };
+    this.#send({ type: "find", requestId, text, direction });
+    this.#change();
+    return promise;
+  }
+
+  #resolveFind(result: TerminalFindResult | undefined): void {
+    this.#pendingFind?.resolve(result);
+    this.#pendingFind = undefined;
+  }
+
   endGesture(cancelled = false) {
     if (cancelled && this.#deferredEndpoint) {
       this.#deferredEndpoint = undefined;
@@ -205,15 +228,20 @@ export class HistoryState {
 
   disconnect() {
     this.#rejectCopy(new Error("Terminal view disconnected before copy completed."));
+    this.#resolveFind(undefined);
     this.#deferredEndpoint = undefined;
   }
 }
-import type { SelectionMode, TerminalPoint, TerminalSelection, TerminalViewport } from "./types.js";
+import type { SelectionMode, TerminalFindDirection, TerminalFindResult, TerminalPoint, TerminalSelection, TerminalViewport } from "./types.js";
 import type { HistoryMetadata, TerminalCommand } from "./wire-types.js";
 
 type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type HistoryViewport = OmitEach<TerminalViewport, "followTail" | "offset">;
 type HistorySelectionState = OmitEach<TerminalSelection, "active" | "pending" | "copying" | "copyError">;
+interface PendingFind {
+  requestId: number;
+  resolve: (result: TerminalFindResult | undefined) => void;
+}
 interface PendingCopy {
   requestId: number; selectionRequestId: number; generation: string;
   resolve: (text: string) => void; reject: (error: unknown) => void;

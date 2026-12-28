@@ -88,6 +88,12 @@ export function validateHistory(history: unknown, columns: number, rows: number)
     integer(history.copy.requestId, "copy request id", 1);
     validateSelectionText(history.copy);
   }
+  if (history.find !== undefined && history.find !== null) {
+    if (!isRecord(history.find)) throw new Error("Missing find metadata");
+    integer(history.find.requestId, "find request id", 1);
+    const count = integer(history.find.count, "find match count", 0, 2147483647);
+    integer(history.find.index, "find match index", count === 0 ? -1 : 0, count - 1);
+  }
   if (history.markers !== undefined) {
     array(history.markers, "history markers", LIMITS.metadataBytes / 48);
     const ids = new Set<string>();

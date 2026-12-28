@@ -27,7 +27,7 @@ import { LinkDetection } from "./link-detection.js";
 import { normalizeLinks } from "./link-options.js";
 import type { DetectedLink, LinkDetectionSnapshot } from "./link-detection.js";
 import type { MouseCapture, PointerHyperlink } from "./mouse-input.js";
-import type { CopySelectionOptions, InputActionHandler, InputDecision, InputBinding,
+import type { CopySelectionOptions, TerminalFindDirection, TerminalFindResult, InputActionHandler, InputDecision, InputBinding,
   TerminalActionName, TerminalGeometry, TerminalInput, TerminalInputContext, TerminalPeer,
   TerminalRendererPreference, TerminalSelection, TerminalSizing, TerminalSizingState, TerminalStats, TerminalViewport,
   TerminalProgress, TerminalShellIntegration, TerminalWorkingDirectory, TerminalCommandMark,
@@ -749,6 +749,10 @@ export class WebTerminal implements WebTerminalHandle {
     this.#scrollbarController?.invalidate();
   }
   clearSelection() { this.#inspectionError = ""; this.#history.clear(); }
+  findText(text: string, direction: TerminalFindDirection): Promise<TerminalFindResult | undefined> {
+    this.#scrollbarController?.activity();
+    return this.#history.find(text, direction);
+  }
 
   /** Re-notifies selection UI hosts after an external styling/policy change. */
   refreshSelectionUI() {

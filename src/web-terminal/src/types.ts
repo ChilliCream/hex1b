@@ -66,6 +66,9 @@ export type TerminalSelection = (
   copying: boolean;
   copyError: string;
 };
+export type TerminalFindDirection = "next" | "previous";
+/** The selected match in reading order, starting at zero, or -1 when nothing matches. */
+export interface TerminalFindResult { readonly index: number; readonly count: number }
 export type TerminalStatusLevel = "info" | "ready" | "error";
 /** Native WebSocket close details, not an assertion that the terminal workload completed. */
 export interface TerminalCloseDetails {
@@ -380,6 +383,11 @@ export interface WebTerminalHandle {
   /** Repaint after changing host-owned painter state or embedding theme colors. */
   refreshScrollbar(): void;
   clearSelection(): void;
+  /**
+   * Selects the next or previous match of literal text in the screen and its history and scrolls to it, wrapping at
+   * the ends. Resolves undefined when a later search or a disconnect replaces this one.
+   */
+  findText(text: string, direction: TerminalFindDirection): Promise<TerminalFindResult | undefined>;
   refreshSelectionUI(): void;
   copySelection(options?: CopySelectionOptions): Promise<string>;
   paste(text: string): void;

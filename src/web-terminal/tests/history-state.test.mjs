@@ -16,6 +16,22 @@ function selected(requestId = 1, text = "hello") {
   return { requestId, status: "valid", mode: "word", ranges: [{ row: 0, startColumn: 1, endColumn: 6 }], text };
 }
 
+test("Find ignores superseded results and settles pending searches on disconnect", async () => {
+  const commands = [];
+  const state = new HistoryState(command => commands.push(command));
+  state.accept(history(), 1);
+  const first = state.find("err", "next");
+  const second = state.find("error", "previous");
+  assert.equal(await first, undefined);
+  assert.deepEqual(commands[1], { type: "find", requestId: 2, text: "error", direction: "previous" });
+  state.accept(history({ requestId: 1, find: { requestId: 1, index: 0, count: 5 } }), 2);
+  state.accept(history({ requestId: 2, find: { requestId: 2, index: 1, count: 2 } }), 3);
+  assert.deepEqual(await second, { index: 1, count: 2 });
+  const pending = state.find("error", "next");
+  state.disconnect();
+  assert.equal(await pending, undefined);
+});
+
 test("Absolute scrolling anchors every target to the presented rows, not an unacknowledged delta", () => {
   const commands = [];
   const state = new HistoryState(command => commands.push(command));

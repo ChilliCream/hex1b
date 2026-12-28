@@ -1417,6 +1417,11 @@ actions reject if selection/input/focus changes before their asynchronous work
 can be applied safely. Errors are surfaced rather than silently reported as
 successful copies or pastes.
 
+`await terminal.findText(text, "next")` selects a literal match in the screen or
+scrollback and brings it into view. Use `"previous"` to step backwards. The result
+has a zero-based `index` and a `count` (`-1` and `0` for a miss). A superseded
+search or disconnect resolves to `undefined`. Call `clearSelection()` to dismiss it.
+
 ### Hyperlinks
 
 Hold Ctrl or Cmd and click an OSC 8 hyperlink to open its destination in a new
