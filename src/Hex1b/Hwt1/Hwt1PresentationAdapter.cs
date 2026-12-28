@@ -458,7 +458,7 @@ public sealed class Hwt1PresentationAdapter :
 
     /// <summary>Processes one complete UTF-8 HWT1 client JSON message.</summary>
     /// <param name="utf8Json">An acknowledgement, resync, resize, requestPrimary, input, paste, key, mouse,
-    /// viewport, marker, selection, copy, or colorEncoding message, at most 64 KiB.</param>
+    /// viewport, marker, selection, copy, or colorEncoding message, at most 8 MiB.</param>
     /// <param name="cancellationToken">Cancels processing and workload input writes.</param>
     /// <returns>A task that completes when the message has been handled.</returns>
     /// <remarks>
@@ -499,8 +499,8 @@ public sealed class Hwt1PresentationAdapter :
         var terminal = _terminal ?? throw new InvalidOperationException("Attach the adapter to a terminal before handling messages.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposedCancellation.Token);
         linked.Token.ThrowIfCancellationRequested();
-        if (utf8Json.Length > 64 * 1024)
-            throw new InvalidDataException("HWT1 input exceeds 64 KiB.");
+        if (utf8Json.Length > 8 * 1024 * 1024)
+            throw new InvalidDataException("HWT1 input exceeds 8 MiB.");
         using var document = JsonDocument.Parse(utf8Json);
         var command = document.RootElement;
         switch (command.GetProperty("type").GetString())
