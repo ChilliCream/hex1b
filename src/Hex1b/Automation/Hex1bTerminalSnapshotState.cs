@@ -1,3 +1,5 @@
+using Hex1b.Input;
+
 namespace Hex1b.Automation;
 
 internal sealed record Hex1bTerminalSnapshotState(
@@ -41,4 +43,7 @@ internal sealed record Hex1bTerminalSnapshotState(
 {
     internal LineRendition[] LineRenditions { get; init; } = [];
     internal TerminalProgramStatusSnapshot ProgramStatus { get; init; } = new([]);
+    internal KittyKeyboardFlags KittyKeyboardFlags { get; init; }
+    internal KittyKeyboardFlags[] MainKittyKeyboardStack { get; init; } = [];
+    internal KittyKeyboardFlags[] AlternateKittyKeyboardStack { get; init; } = [];
 }

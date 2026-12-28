@@ -672,6 +672,42 @@ reset, overlap, ordering, and replay after mode changes; constructing a sequence
 must not freeze its wire encoding. Keep physical layout, AltGr/IME, and negotiated
 keyboard protocols distinct from this logical-key encoding contract.
 
+### Held Keys and Embedded Input
+
+Inject literal `Hex1bKeyEvent` press/repeat/release events through
+`Hex1bAppWorkloadAdapter.TryWriteInputEvent` when testing app routing, independently
+of presentation parsing and negotiation. Test raw parsing separately. For
+embedded terminals, negotiate the child's flags independently of the host and
+assert literal workload bytes. Gate the first child write to exercise backpressure;
+enqueue repeat, release and a following app binding as an ordering sentinel.
+See `KittyEmbeddedInputTests`.
+
+For adapter negotiation, distinguish declared host support, successful output, and
+an effective-flags reply from the physical input source. An emulated terminal's
+own keyboard stack is not that source. Require both report-events (2) and
+report-all (8) before treating every identity-bearing press as release-capable.
+Gate input before dispatch to exercise bytes already in flight across the query,
+then verify source epochs in order with queued keys. Include text, Enter, Tab,
+and Backspace as the first held key, before observing any release. See
+`KittyAppNegotiationTests` for these cases and raw/presentation ingress tests in
+`KittyAppIngressTests.cs` for fragmented CSI, UTF-8, and opaque bracketed paste.
+
+For read/query races, distinguish completion of a presentation read from execution
+of its await continuation. A controlled `IValueTaskSource` can complete the read
+while withholding that continuation until a blocked query write finishes; the
+already-completed input must not acquire the new query epoch. Cover a read that
+is still pending across delivery too, so genuine first replies remain accepted.
+See `PresentationInput_ReadCompletesBeforeQueryButResumesAfter_CannotConfirm`
+and `PresentationInput_ReadPendingAcrossQuery_AcceptsFirstReply`.
+
+For held-key cancellation, register a callback that signals entry and waits on a
+test-controlled gate. Route release on a worker with `WaitAsync`, prove subsequent
+input progresses while the registration is blocked, then release the gate in
+`finally`. Shutdown must drain both the handler and cancellation registration
+before disposing the token source. Do not rely on sleeps or on cancellation
+callbacks always returning promptly. See
+`InputRouterTests.RouteInput_BlockingCancellationRegistration_DoesNotBlockReleaseOrNextInput`.
+
 ### Workload Binary Compatibility
 
 Compile a separate fixture against a pinned published Hex1b package, not the
