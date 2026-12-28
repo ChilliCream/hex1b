@@ -35,7 +35,7 @@ export type TerminalSizing =
 export type TerminalSizingState =
   | { mode: "auto"; fontSize: number }
   | { mode: "fixed"; fontSize: number; columns: number; rows: number };
-export interface TerminalFontFace { url: string; weight?: string; style?: string }
+export interface TerminalFontFace { url: string; weight?: string; style?: string; unicodeRange?: string }
 /** Without faces, a non-generic family must be installed locally in the worker's environment. */
 export interface TerminalFont { family: string; faces?: readonly TerminalFontFace[] }
 export type TerminalBuffer = "main" | "alternate";
