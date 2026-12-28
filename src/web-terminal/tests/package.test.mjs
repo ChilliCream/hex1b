@@ -16,7 +16,7 @@ test("Package entry exposes only the supported runtime API", () => {
     "getCmdlineUrl", "linkAction", "parseCommandMarkParameters", "renderDefaultScrollbar", "renderDefaultScrollbarTooltip"
   ]);
   assert.equal(entry.MIN_FONT_SIZE, 8);
-  assert.equal(entry.MAX_FONT_SIZE, 32);
+  assert.equal(entry.MAX_FONT_SIZE, 48);
   assert.equal(typeof entry.WebTerminal.mount, "function");
   assert.notEqual(entry.defaultInputBindings(), entry.defaultInputBindings());
 });

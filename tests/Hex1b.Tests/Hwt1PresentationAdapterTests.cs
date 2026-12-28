@@ -86,8 +86,8 @@ public class Hwt1PresentationAdapterTests
     [DataRow(1, 0)]
     [DataRow(-1, 1)]
     [DataRow(1, -1)]
-    [DataRow(301, 1)]
-    [DataRow(1, 101)]
+    [DataRow(1025, 1)]
+    [DataRow(1, 257)]
     public void Constructor_InvalidDimensions_Rejects(int columns, int rows)
     {
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Hwt1PresentationAdapter(columns, rows));
@@ -567,8 +567,8 @@ public class Hwt1PresentationAdapterTests
     [TestMethod]
     [DataRow("""{"type":"pause","paused":true}""")]
     [DataRow("""{"type":"rate","rate":60,"batch":100}""")]
-    [DataRow("""{"type":"resize","columns":301,"rows":10}""")]
-    [DataRow("""{"type":"resize","columns":20,"rows":101}""")]
+    [DataRow("""{"type":"resize","columns":1025,"rows":10}""")]
+    [DataRow("""{"type":"resize","columns":20,"rows":257}""")]
     [DataRow("""{"type":"resize","columns":0,"rows":10}""")]
     [DataRow("""{"type":"resize","columns":20,"rows":0}""")]
     [DataRow("""{"type":"resize","columns":-1,"rows":10}""")]
@@ -577,7 +577,7 @@ public class Hwt1PresentationAdapterTests
     [DataRow("""{"type":"requestPrimary","columns":20,"rows":0}""")]
     [DataRow("""{"type":"requestPrimary","columns":-1,"rows":10}""")]
     [DataRow("""{"type":"requestPrimary","columns":20,"rows":-1}""")]
-    [DataRow("""{"type":"requestPrimary","columns":20,"rows":101}""")]
+    [DataRow("""{"type":"requestPrimary","columns":20,"rows":257}""")]
     [DataRow("""{"type":"ack","revision":1}""")]
     public async Task HandleMessageAsync_InvalidCommand_RejectsWithoutChangingDimensions(string json)
     {

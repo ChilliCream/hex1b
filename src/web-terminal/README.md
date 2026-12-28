@@ -466,9 +466,9 @@ does not claim universal or individually verified bundler support.
 | `inputBindings`, `onInput`, `actions` | Per-view input policy and custom actions. |
 | `onSelectionUI` | Synchronous, cancelable UI notification hook. |
 
-Font size is an integer from 8–32, defaulting to 16. Import `MIN_FONT_SIZE` and
+Font size is an integer from 8–48, defaulting to 16. Import `MIN_FONT_SIZE` and
 `MAX_FONT_SIZE` from `@hex1b/web-terminal` for sizing controls. Requested fixed grids allow
-1–300 columns and 1–100 rows, matching `Hex1bTerminal`'s minimum of one cell
+1–1024 columns and 1–256 rows, matching `Hex1bTerminal`'s minimum of one cell
 in each dimension. Automatic sizing uses the same bounds. The producer still owns actual grid geometry.
 `resize()`, `setSizing()`, and automatic resize requests require primary
 ownership. `requestPrimary()` explicitly requests ownership; inspect `peer` or
