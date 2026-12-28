@@ -1,7 +1,7 @@
 import type { HyperlinkRange, TerminalCell } from "./wire-types.js";
 import type { SelectionRange } from "./types.js";
 import type { TerminalLinkAction, TerminalLinkActivation, TerminalLinkDetectionError,
-  TerminalLinkOptions, TerminalLinkRule, TerminalLinkTextMode } from "./link-types.js";
+  TerminalLinkOptions, TerminalLinkResolution, TerminalLinkRule, TerminalLinkTextMode } from "./link-types.js";
 import { LINK_LIMITS, normalizeLinks, validateLinkAction } from "./link-options.js";
 import { extractLinkText, mapLinkRange } from "./link-text.js";
 import type { MappedLinkChunk } from "./link-text.js";
@@ -13,14 +13,18 @@ export interface LinkDetectionSnapshot {
   revision: number; columns: number; rows: number;
   cells: readonly (TerminalCell | undefined)[];
   hyperlinks: readonly HyperlinkRange[];
+  /** Whether the row above soft-wraps into the first row. Undefined when unknown. */
+  topContinues?: boolean;
 }
 export interface DetectedLink {
   id: string;
+  /** Key of the text that holds the link. It stays the same while that text stays in place. */
+  chunk: string;
   action: TerminalLinkAction;
   activation: TerminalLinkActivation;
 }
 interface Work {
-  identity: number; revision: number; snapshot: LinkDetectionSnapshot;
+  revision: number; snapshot: LinkDetectionSnapshot;
   chunks: Map<TerminalLinkTextMode, MappedLinkChunk[]>;
 }
 interface Job { id: number; work: Work; rule: TerminalLinkRule; keys: Map<string, string> }
@@ -61,7 +65,6 @@ export class LinkDetection {
   #cache = new Map<string, LinkScanMatch[]>();
   #cacheSizes = new Map<string, number>();
   #cacheSize = 0;
-  #identity = 0;
   #jobId = 0;
   #revision = 0;
   #disposed = false;
@@ -86,10 +89,11 @@ export class LinkDetection {
     if (this.#disposed || snapshot.revision < this.#revision) return;
     this.#revision = snapshot.revision;
     this.#work = null;
-    this.#publish([]);
-    if (!this.#detection || this.#workerFailed) return;
-    const work: Work = { identity: ++this.#identity, revision: snapshot.revision,
-      snapshot, chunks: new Map() };
+    if (!this.#detection || this.#workerFailed) {
+      this.#publish([]);
+      return;
+    }
+    const work: Work = { revision: snapshot.revision, snapshot, chunks: new Map() };
     try {
       for (const rule of this.#detection.rules) {
         if (!rule.enabled || this.#disabled.has(rule.id)) continue;
@@ -97,9 +101,13 @@ export class LinkDetection {
         if (!work.chunks.has(mode)) work.chunks.set(mode, extractLinkText(snapshot, mode));
       }
     } catch (error) {
+      this.#publish([]);
       this.#error("limit", null, error);
       return;
     }
+    // Links in unchanged text stay active while the changed text is scanned.
+    const unchanged = new Set([...work.chunks.values()].flat().map(mapped => mapped.key));
+    this.#republish(this.#links.filter(link => unchanged.has(link.chunk)));
     this.#work = work;
     this.#pump();
   }
@@ -108,13 +116,11 @@ export class LinkDetection {
     if (this.#disposed || revision < this.#revision) return;
     this.#revision = revision;
     if (this.#work) this.#work.revision = revision;
-    this.#publish(this.#links.map(link => Object.freeze({ ...link,
-      activation: Object.freeze({ ...link.activation, revision }) })));
+    this.#republish(this.#links);
   }
 
   clear(): void {
     this.#terminate();
-    this.#identity++;
     this.#work = null;
     this.#cache.clear(); this.#cacheSizes.clear(); this.#cacheSize = 0;
     if (!this.#disposed) this.#publish([]);
@@ -124,6 +130,11 @@ export class LinkDetection {
     if (this.#disposed) return;
     this.clear();
     this.#disposed = true;
+  }
+
+  #republish(links: readonly DetectedLink[]): void {
+    this.#publish(links.map(link => Object.freeze({ ...link,
+      activation: Object.freeze({ ...link.activation, revision: this.#revision }) })));
   }
 
   #publish(links: readonly DetectedLink[]): void {
@@ -234,28 +245,32 @@ export class LinkDetection {
       try {
         for (const mapped of work.chunks.get(rule.text ?? "logicalLine") ?? []) {
           for (const candidate of this.#cache.get(this.#cacheKey(rule, mapped)) ?? []) {
-            const ranges = mapLinkRange(mapped, candidate.index, candidate.text.length);
-            if (!ranges || overlaps(ranges)) continue;
+            const matched = mapLinkRange(mapped, candidate.index, candidate.text.length);
+            if (!matched || overlaps(matched)) continue;
             const match = Object.freeze({ ...candidate, captures: Object.freeze([...candidate.captures]),
               groups: Object.freeze({ ...candidate.groups }), chunk: mapped.chunk });
-            const resolution = rule.resolve ? rule.resolve(match) : { target: candidate.text };
+            const resolution: TerminalLinkResolution | null = rule.resolve ? rule.resolve(match) : { target: candidate.text };
             if (this.#work !== work || this.#disposed) return;
             if (resolution === null) continue;
             if (typeof resolution !== "object" || resolution === undefined ||
                 "then" in resolution || typeof resolution.target !== "string") throw new TypeError("Resolver must return a synchronous link resolution or null");
+            const { length = candidate.text.length } = resolution;
+            if (!Number.isInteger(length) || length < 1 || length > candidate.text.length)
+              throw new TypeError("Resolver length must select 1 or more units of the match");
+            const ranges = mapLinkRange(mapped, candidate.index, length);
+            if (!ranges) continue;
             const action = resolution.action === undefined ? rule.action : resolution.action;
             validateLinkAction(action, this.#options.actions);
             if (links.length + ruleLinks.length >= LINK_LIMITS.matches) throw new RangeError("Resolved link limit exceeded");
             const activation: TerminalLinkActivation = Object.freeze({
               source: "detected", ruleId: rule.id,
               kind: rule.builtin ? (rule.builtin === "url" || rule.builtin === "uri" ? "uri" : "path") : rule.kind!,
-              text: candidate.text, target: resolution.target,
+              text: candidate.text.slice(0, length), target: resolution.target,
               ranges: Object.freeze(ranges.map(range => Object.freeze(range))),
               revision: work.revision, data: resolution.data,
             });
-            ruleLinks.push(Object.freeze({ id: JSON.stringify([work.identity, rule.id,
-              ranges[0].row, ranges[0].startColumn, candidate.index]),
-              action, activation }));
+            ruleLinks.push(Object.freeze({ id: JSON.stringify([rule.id, mapped.key, candidate.index, resolution.target]),
+              chunk: mapped.key, action, activation }));
             ruleRanges.push(...ranges);
           }
         }

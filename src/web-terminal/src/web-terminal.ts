@@ -234,7 +234,9 @@ export class WebTerminal implements WebTerminalHandle {
       onChange: (revision, links) => {
         if (this.#disposed || !this.#connected || revision !== this.#linkRevision) return;
         this.#detectedLinks = links;
-        this.#replacePresentedLinks([]);
+        // Text that a frame left alone reports the same links again; those stay active without a gap.
+        const presented = new Set(this.#presentedLinks.map(link => link.id));
+        this.#replacePresentedLinks(links.filter(link => presented.has(link.id)));
         this.#requestLinkDecorations();
       },
       onError: error => {
@@ -536,7 +538,7 @@ export class WebTerminal implements WebTerminalHandle {
         row.push(range);
         this.#osc8Rows.set(range.row, row);
       }
-      this.#replacePresentedLinks([]);
+      if (message.linkGeneration !== this.#linkGeneration) this.#replacePresentedLinks([]);
       this.#pendingLinks = undefined;
       const first = !this.#hasGeometry;
       const geometryChanged = first || (["columns", "rows", "cellWidth", "cellHeight", "mouseTracking"] as const)
@@ -1027,15 +1029,13 @@ export class WebTerminal implements WebTerminalHandle {
 
   #acceptLinkSnapshot(snapshot: LinkDetectionSnapshot): void {
     this.#linkSnapshot = snapshot;
-    this.#detectedLinks = [];
-    this.#replacePresentedLinks([]);
     this.#pendingLinks = undefined;
     this.#linkDetector.update(snapshot);
     this.#mouse?.refresh();
   }
 
   #detectedPointerId(link: DetectedLink): string {
-    return `detected/${this.#linkGeneration}/${this.#linkRevision}/${link.id}`;
+    return `detected/${this.#linkGeneration}/${link.id}`;
   }
 
   #replacePresentedLinks(links: readonly DetectedLink[]): void {
@@ -1074,7 +1074,7 @@ export class WebTerminal implements WebTerminalHandle {
         ? (!/[\u0000-\u0020\u007f]/u.test(osc8.uri) && URL.canParse(osc8.uri) ? osc8.uri : null)
         : this.#hyperlinks.at(point);
       if (!target || (this.#links.osc8 && this.#linkSnapshot?.revision !== this.#linkRevision)) return null;
-      return { id: `osc8/${this.#linkGeneration}/${this.#linkRevision}/${osc8.row}/${osc8.startColumn}/${osc8.endColumn}`,
+      return { id: `osc8/${this.#linkGeneration}/${osc8.row}/${osc8.startColumn}/${osc8.endColumn}/${target}`,
         target, activation: "modifierClick" };
     }
     const detection = this.#links.detection;
