@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { browser, mounting, present } from "./fixtures/browser.mjs";
 
+test("Mount adopts the terminal stylesheet without requiring an inline style element", async t => {
+  const view = await mounting(t, browser(t));
+  await view.worker.request("open");
+  await present(view, {});
+  const terminal = await view.promise;
+  const shadow = terminal.element.shadowRoot;
+  assert.doesNotMatch(shadow.innerHTML, /<style\b/i);
+  assert.match(shadow.adoptedStyleSheets[0].text, /\.viewport\s*\{/);
+  terminal.dispose();
+});
+
 test("Live padding and beside controls preserve the worker and request only primary grid changes", async t => {
   const observers = [];
   const layouts = [];
