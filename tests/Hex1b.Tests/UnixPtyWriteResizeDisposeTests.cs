@@ -207,6 +207,30 @@ public class UnixPtyWriteResizeDisposeTests
 
     [TestMethod]
     [TestCategory("Unix")]
+    [DataRow(0, 0)]
+    [DataRow(10, 20)]
+    public async Task StartAndResize_WithCellPixelSize_ReportTerminalSizeInPixels(int cellWidth, int cellHeight)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            Assert.Inconclusive("Requires a Unix PTY.");
+            return;
+        }
+
+        await using var handle = new UnixPtyHandle(cellPixelWidth: cellWidth, cellPixelHeight: cellHeight);
+        await handle.StartAsync("/bin/sh", ["-c", "sleep 60"], null, new(), 80, 24, CancellationToken.None).WaitAsync(Deadline);
+
+        Assert.AreEqual(0, UnixTerminalInterop.GetWindowPixelSize(handle.MasterFileDescriptor, out var width, out var height));
+        Assert.AreEqual((80 * cellWidth, 24 * cellHeight), (width, height));
+
+        handle.Resize(100, 30);
+
+        Assert.AreEqual(0, UnixTerminalInterop.GetWindowPixelSize(handle.MasterFileDescriptor, out width, out height));
+        Assert.AreEqual((100 * cellWidth, 30 * cellHeight), (width, height));
+    }
+
+    [TestMethod]
+    [TestCategory("Unix")]
     public async Task ConcurrentWriteResizeAndDispose_RealUnixPty_CompletesWithoutExceptionsOrHangs()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
