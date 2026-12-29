@@ -78,3 +78,38 @@ test("Invalid live layout options leave previous normalized state untouched", as
   assert.equal(terminal.scrollbar.placement, "overlay");
   terminal.dispose();
 });
+
+test("A primary view that regains its size before a resize arrives requests its size again", async t => {
+  const observers = [];
+  const workers = browser(t, {
+    ResizeObserver: class {
+      constructor(callback) { observers.push(callback); }
+      observe() {}
+      disconnect() {}
+    }
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const view = await mounting(t, workers);
+  const resize = width => {
+    observers[0]([{ contentRect: { width, height: 480 } }]);
+    t.mock.timers.tick(50);
+  };
+  resize(800);
+  await view.worker.request("open");
+  await present(view, { columns: 80, rows: 24, revision: 1 });
+  const terminal = await view.promise;
+  t.mock.timers.tick(50);
+
+  resize(400);
+  resize(800);
+  await present(view, { columns: 40, rows: 24, revision: 2, full: true });
+  assert.equal(terminal.geometry.columns, 40);
+  t.mock.timers.tick(50);
+  await view.worker.request("flush");
+
+  assert.deepEqual(view.worker.commands.filter(command => command.type === "resize"), [
+    { type: "resize", columns: 40, rows: 24 },
+    { type: "resize", columns: 80, rows: 24 }
+  ]);
+  terminal.dispose();
+});
