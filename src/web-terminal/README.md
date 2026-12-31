@@ -1415,6 +1415,8 @@ You can also call `scrollLines()`, `scrollToLive()`, `clearSelection()`,
 `copySelection({ clear: true })`, `paste(text)`, or `pasteClipboard()` directly.
 Set `copyOnSelect: true` to copy each finished mouse selection without clearing it.
 Plain clicks do not copy.
+Set `statusOverlay: false` to show no messages or buttons over the output. Errors still
+reach `onInputError` and `onStatus`.
 Copy uses authoritative producer selection text, not rendered cells. Clipboard
 actions reject if selection/input/focus changes before their asynchronous work
 can be applied safely. Errors are surfaced rather than silently reported as
