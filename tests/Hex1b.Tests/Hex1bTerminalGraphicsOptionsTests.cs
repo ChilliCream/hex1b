@@ -8,6 +8,7 @@ public class Hex1bTerminalGraphicsOptionsTests
     {
         var options = new Hex1bTerminalGraphicsOptions();
 
+        Assert.IsTrue(options.Enabled);
         Assert.AreEqual(1024 * 1024, options.MaximumRetainedInputBytesPerImage);
         Assert.AreEqual(16L * 1024 * 1024, options.MaximumRasterPixelsPerImage);
         Assert.AreEqual(64L * 1024 * 1024, options.MaximumRasterOperationsPerImage);
