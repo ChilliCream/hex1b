@@ -560,7 +560,11 @@ export class WebTerminal implements WebTerminalHandle {
         this.#lastRequested = undefined;
       }
       if (first || (!oldPeer.isPrimary && this.#peer.isPrimary)) this.#queueResize(true);
-      if (this.#lastRequested === `${message.columns}x${message.rows}`) this.#lastRequested = undefined;
+      if (this.#lastRequested === `${message.columns}x${message.rows}`) {
+        this.#lastRequested = undefined;
+        // The container may have changed again while the request was pending.
+        this.#queueResize();
+      }
       if (Object.hasOwn(message, "history")) {
         this.#screenText = message.text;
         this.#markerState.accept(message.history, message.revision);
