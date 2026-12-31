@@ -597,7 +597,7 @@ public class Hwt1PresentationAdapterTests
         await using var terminal = CreateTerminal(presentation, new RecordingWorkload());
 
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            presentation.HandleMessageAsync(new byte[64 * 1024 + 1]));
+            presentation.HandleMessageAsync(new byte[8 * 1024 * 1024 + 1]));
     }
 
     [TestMethod]
@@ -615,6 +615,20 @@ public class Hwt1PresentationAdapterTests
         await presentation.HandleMessageAsync(Encoding.UTF8.GetBytes(json));
 
         TestSeq.AreEqual(Encoding.UTF8.GetBytes(expected), TestSeq.Single(workload.Input));
+    }
+
+    [TestMethod]
+    public async Task HandleMessageAsync_LargePaste_WritesItAsOnePaste()
+    {
+        var workload = new RecordingWorkload();
+        await using var presentation = new Hwt1PresentationAdapter(20, 10);
+        await using var terminal = CreateTerminal(presentation, workload);
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("\x1b[?2004h"));
+        var text = new string('a', 1024 * 1024);
+
+        await presentation.HandleMessageAsync(Encoding.UTF8.GetBytes($$"""{"type":"paste","text":"{{text}}"}"""));
+
+        TestSeq.AreEqual(Encoding.UTF8.GetBytes("\x1b[200~" + text + "\x1b[201~"), TestSeq.Single(workload.Input));
     }
 
     [TestMethod]

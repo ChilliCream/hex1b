@@ -1391,7 +1391,7 @@ terminal-key encoding, so map it to a local action rather than the
 `application` key route. Read-only remains enforced on all terminal input
 paths, even custom bindings; it is still not server-side authorization.
 
-Pastes whose serialized UTF-8 HWT1 command exceeds 64 KiB are rejected locally,
+Pastes whose serialized UTF-8 HWT1 command exceeds 8 MiB are rejected locally,
 rather than disconnecting the view or silently truncating text. Large/multiline
 paste confirmation UI is not implemented yet.
 

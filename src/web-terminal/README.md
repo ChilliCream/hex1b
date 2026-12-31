@@ -134,8 +134,9 @@ fail the view rather than dropping deltas or accumulating frames.
 before invoking the next send, preserving completion order as well as invocation
 order. Resolve after the underlying channel accepts the control in order, not
 after a response frame. Throw/reject to report failure. Queued controls are bounded
-to 256 messages / 1 MiB (including the active send); overflow fails the view. The
-WebSocket adapter additionally caps the browser's outgoing buffer at 1 MiB.
+to 256 messages, and no further control is accepted while more than 8 MiB wait
+(including the active send); overflow fails the view. The WebSocket adapter applies
+the same 8 MiB to the browser's outgoing buffer.
 Adapters must keep their own native/channel buffering bounded too.
 
 **Lifetime:** `signal` aborts on disposal, timeout, failed attachment, fatal error,
