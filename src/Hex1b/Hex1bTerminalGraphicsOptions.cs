@@ -34,6 +34,15 @@ namespace Hex1b;
 public sealed class Hex1bTerminalGraphicsOptions
 {
     /// <summary>
+    /// Gets or sets whether the terminal supports graphics. The default is <see langword="true"/>.
+    /// </summary>
+    /// <remarks>
+    /// When false, Kitty graphics commands and Sixel images are consumed without being shown or answered,
+    /// and the terminal does not report Sixel support, so programs fall back to text.
+    /// </remarks>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the maximum number of source input bytes retained for one
     /// graphic. The default is 1 MiB.
     /// </summary>
@@ -113,6 +122,7 @@ public sealed class Hex1bTerminalGraphicsOptions
 
     internal Hex1bTerminalGraphicsOptions Clone() => new()
     {
+        Enabled = Enabled,
         MaximumRetainedInputBytesPerImage = MaximumRetainedInputBytesPerImage,
         MaximumRasterPixelsPerImage = MaximumRasterPixelsPerImage,
         MaximumRasterOperationsPerImage = MaximumRasterOperationsPerImage,

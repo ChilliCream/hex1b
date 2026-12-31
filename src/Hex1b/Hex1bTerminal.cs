@@ -90,6 +90,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     private readonly TimeProvider _timeProvider;
     private readonly KgpTerminalGraphicsState _kgpGraphicsState;
     private readonly SixelGraphicsState _sixelGraphicsState;
+    private readonly bool _graphicsEnabled;
     private long _sixelPlacementSequence;
     private ITimer? _kgpAnimationTimer;
     private int _selectedHistoryCount;
@@ -387,6 +388,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         _sessionStart = _timeProvider.GetUtcNow();
         _metrics = options.Metrics ?? Diagnostics.Hex1bMetrics.Default;
         var sixelPolicy = options.CreateSixelPolicy();
+        _graphicsEnabled = options.Graphics.Enabled;
         var graphicsBudgets = new TerminalGraphicsRetainedBudgetSet(
             options.Graphics.MaximumRetainedBytesPerScreen,
             options.Graphics.MaximumRetainedInputBytesPerImage,
@@ -4130,10 +4132,10 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         // (confirmed unsupported) must not be advertised — see
         // SixelPresentationSupport's remarks for why those are distinct states that
         // nonetheless agree here on the workload-facing answer.
-        var sixelSupported = Capabilities.SixelSupport is
+        var sixelSupported = _graphicsEnabled && (Capabilities.SixelSupport is
             SixelPresentationSupport.Native or
             SixelPresentationSupport.Headless
-            || Capabilities.SupportsSixel;
+            || Capabilities.SupportsSixel);
         var response = sixelSupported ? "\x1b[?62;4c" : "\x1b[?62c";
         _ = SendProtocolResponseAsync(Encoding.UTF8.GetBytes(response));
     }
@@ -6448,6 +6450,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         bool payloadComplete,
         List<CellImpact>? impacts)
     {
+        if (!_graphicsEnabled)
+            return;
+
         var processingStarted = Stopwatch.GetTimestamp();
         try
         {
@@ -7838,7 +7843,7 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
     /// </summary>
     private void ProcessKgpCommand(KgpToken token)
     {
-        if (_disposed || !Capabilities.SupportsKgp)
+        if (_disposed || !_graphicsEnabled || !Capabilities.SupportsKgp)
             return;
 
         if (!KgpCommandParser.TryParse(token.ControlData, out var command, out var failure))

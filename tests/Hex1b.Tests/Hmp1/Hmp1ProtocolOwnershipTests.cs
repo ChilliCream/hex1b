@@ -62,6 +62,33 @@ public class Hmp1ProtocolOwnershipTests
     }
 
     [TestMethod]
+    [DataRow(true, "\x1b_Gi=31;OK\x1b\\\x1b[?62;4c", 2)]
+    [DataRow(false, "\x1b[?62c", 0)]
+    public async Task Output_GraphicsOnBothScreens_FollowTheEnabledOption(bool enabled, string expected, int images)
+    {
+        const string probe = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+        const string draw = "\x1b_Ga=T,i=5,f=24,s=1,v=1,q=2;/wAA\x1b\\\x1bPq#0;2;100;0;0#0~\x1b\\";
+        await using var workload = new QueryWorkload();
+        await using var server = new Hmp1PresentationAdapter(40, 12);
+        await using var producer = Hex1bTerminal.CreateBuilder().WithWorkload(workload)
+            .WithPresentation(server).WithDimensions(40, 12)
+            .WithGraphics(options => options.Enabled = enabled).Build();
+
+        foreach (var screen in new[] { "main", "\x1b[?1049halternate" })
+        {
+            workload.Emit(screen + probe + draw + "DONE");
+            var reply = "";
+            while (reply.Length < expected.Length)
+                reply += await workload.ReadInputAsync();
+            Assert.AreEqual(expected, reply);
+            using var shown = await new Hex1bTerminalInputSequenceBuilder()
+                .WaitUntil(snapshot => snapshot.ContainsText("DONE"), TimeSpan.FromSeconds(5))
+                .Build().ApplyAsync(producer, TestContext.Current.CancellationToken);
+            Assert.AreEqual(images, shown.KgpPlacements.Count + shown.SixelPlacements.Count);
+        }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Output_Da1Query_ProducerAnswersWithoutBroadcastingQuery(bool filtered)
