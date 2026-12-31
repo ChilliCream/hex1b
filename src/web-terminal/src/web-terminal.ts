@@ -291,8 +291,9 @@ export class WebTerminal implements WebTerminalHandle {
     const font = normalizeFont(this.#options.font, location.href);
     this.#sizing = normalizeSizing(this.#options.sizing);
     const shadow = this.element.attachShadow({ mode: "open" });
-    shadow.innerHTML = `
-      <style>
+    // A constructed sheet also applies under a content security policy without inline styles.
+    const styles = new CSSStyleSheet();
+    styles.replaceSync(`
         ${terminalThemeCss}
         :host { display: block; }
         .viewport { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; }
@@ -313,8 +314,9 @@ export class WebTerminal implements WebTerminalHandle {
         .inspection button:focus-visible { outline: 2px solid var(--cp-view-accent); outline-offset: 2px; }
         .inspection-message { color: var(--cp-view-text-muted); max-width: 100%; }
         .inspection-message[data-level=error] { color: var(--cp-view-danger); }
-        textarea { position: absolute; width: 1px; height: 1px; opacity: 0; left: 0; top: 0; padding: 0; border: 0; resize: none; }
-      </style>
+        textarea { position: absolute; width: 1px; height: 1px; opacity: 0; left: 0; top: 0; padding: 0; border: 0; resize: none; }`);
+    shadow.adoptedStyleSheets = [styles];
+    shadow.innerHTML = `
       <div class="viewport"><div class="surface">
         <canvas aria-hidden="true"></canvas>
         <div class="highlights" part="selection-highlights" aria-hidden="true"></div>
