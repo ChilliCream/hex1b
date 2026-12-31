@@ -16,6 +16,8 @@ export type HistorySelection = SelectionText & {
 export interface HistoryMetadata {
   generation: string; buffer: TerminalBuffer; totalRows: number; liveTop: number; top: number;
   following: boolean; requestId: number; rowIds: string[];
+  /** Whether the row above the view soft-wraps into its top row. Absent or null when the server cannot tell. */
+  topContinues?: boolean | null;
   selection: HistorySelection;
   copy: (SelectionText & { requestId: number }) | null;
   markers?: TerminalMarker[];

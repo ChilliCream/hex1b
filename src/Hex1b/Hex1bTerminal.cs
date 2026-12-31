@@ -3002,7 +3002,9 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         }
         else if (_scrollbackBuffer is not null)
         {
+            var firstRowContinues = _scrollbackBuffer.FirstRowContinues;
             _scrollbackBuffer.Clear();
+            _scrollbackBuffer.FirstRowContinues = firstRowContinues;
             foreach (var sbRow in result.ScrollbackRows)
             {
                 _scrollbackBuffer.PushWithIdentity(sbRow.Cells, sbRow.OriginalWidth, _timeProvider.GetUtcNow(), sbRow.Rendition);
