@@ -399,6 +399,29 @@ public sealed class Hmp1PresentationAdapter : ITerminalLifecycleAwarePresentatio
         }
     }
 
+    /// <summary>
+    /// Erases the main screen, the alternate screen and the scrollback of the producer, and homes the cursor.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels waiting for output that is being applied.</param>
+    /// <remarks>
+    /// Every view shows the cleared terminal. This also works after the program ended. A running program is not told,
+    /// so a full-screen program stays blank until it draws again. An unfinished control sequence is discarded.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The muxer is not attached to a producer.</exception>
+    public async Task ClearAsync(CancellationToken cancellationToken = default)
+    {
+        var terminal = _terminal ?? throw new InvalidOperationException("Attach the muxer to a producer first.");
+        await terminal.Hmp1OutputStateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await WriteOutputAsync(terminal.ClearScreensAndScrollback(), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            terminal.Hmp1OutputStateLock.Release();
+        }
+    }
+
     internal Hwt1Peer GetBrowserPeer(Hmp1ClientSession session)
     {
         lock (_sessionsLock)

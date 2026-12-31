@@ -1852,6 +1852,25 @@ public sealed partial class Hex1bTerminal : IDisposable, IAsyncDisposable
         return pending;
     }
 
+    /// <summary>
+    /// Erases both screens and the scrollback, homes the cursor and returns the output that does the same in a viewer.
+    /// </summary>
+    internal ReadOnlyMemory<byte> ClearScreensAndScrollback()
+    {
+        // The caller holds Hmp1OutputStateLock.
+        // Drop an unfinished sequence here. A viewer has its own copy: CAN cancels it, and ST ends a string that ignores CAN.
+        _incompleteSequenceBuffer = "";
+        const string cancel = "\x18\x1b\\";
+        const string clear = "\x1b[3J\x1b[2J\x1b[H";
+        // ED reaches only the active screen, and the main screen keeps its text and scrollback behind the alternate one.
+        var output = Encoding.UTF8.GetBytes(InAlternateScreen
+            ? $"{cancel}\x1b[?1049l{clear}\x1b[?1049h"
+            : $"{cancel}{clear}");
+        var tokenization = TokenizeRawWorkloadOutput(output);
+        ApplyTokens(tokenization.Tokens, tokenization.FramedDcs);
+        return output;
+    }
+
     private RawOutputTokenization TokenizeRawWorkloadOutput(ReadOnlySpan<byte> data)
     {
         var batch = _dcsByteStreamParser.Process(data);
