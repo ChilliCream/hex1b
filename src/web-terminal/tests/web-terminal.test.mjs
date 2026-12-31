@@ -141,11 +141,20 @@ test("Custom font sources resolve against the caller and copy descriptors", () =
   const input = { family: "Developer Font", faces: [{ url: "../fonts/custom.woff2", weight: "100 900", style: "italic" }] };
   const result = normalizeFont(input, "https://example.test/app/view");
   assert.deepEqual(result, { family: "Developer Font", faces: [
-    { url: "https://example.test/fonts/custom.woff2", weight: "100 900", style: "italic" }
+    { url: "https://example.test/fonts/custom.woff2", weight: "100 900", style: "italic", unicodeRange: "U+0-10FFFF" }
   ] });
   result.faces[0].weight = "400";
   assert.equal(input.faces[0].weight, "100 900");
   assert.deepEqual(normalizeFont({ family: "monospace" }), { family: "monospace", faces: [] });
+});
+
+test("Font subsets with the same weight retain their distinct Unicode ranges", () => {
+  const faces = [
+    { url: "latin.woff2", weight: "100 900", unicodeRange: "U+0000-00FF" },
+    { url: "symbols.woff2", weight: "100 900", unicodeRange: "U+E000-F8FF, U+F0000-FFFFD" }
+  ];
+  const font = normalizeFont({ family: "Terminal", faces });
+  assert.deepEqual(font.faces.map(face => face.unicodeRange), faces.map(face => face.unicodeRange));
 });
 
 test("Font configuration rejects malformed families and face descriptors", () => {

@@ -1707,6 +1707,9 @@ const font = {
 };
 ```
 
+For fonts split across files, set each face's `unicodeRange` to its CSS Unicode
+range, for example `"U+0000-00FF"`. Omit it to cover the full Unicode range.
+
 Custom face URLs resolve against the host page before the configuration reaches
 the worker. Page-loaded fonts are not inherited by workers: supply face URLs,
 a locally installed family, or a generic family such as `monospace`. A generic
