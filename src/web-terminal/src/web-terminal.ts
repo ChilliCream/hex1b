@@ -205,6 +205,8 @@ export class WebTerminal implements WebTerminalHandle {
     if (options.copyOnSelect !== undefined && typeof options.copyOnSelect !== "boolean")
       throw new TypeError("copyOnSelect must be a boolean");
     this.#copyOnSelect = options.copyOnSelect ?? false;
+    if (options.statusOverlay !== undefined && typeof options.statusOverlay !== "boolean")
+      throw new TypeError("statusOverlay must be a boolean");
     this.#renderer = normalizeRenderer(options.renderer);
     this.#colorMode = normalizeColorMode(options.colorMode);
     this.#palettes = {
@@ -306,7 +308,7 @@ export class WebTerminal implements WebTerminalHandle {
         .highlight { position: absolute; }
         .selection-ui-slot { position: absolute; inset: 0; display: block; pointer-events: none; font: 11px/1.4 var(--cp-view-font-family); color: var(--cp-view-text); }
         .inspection { position: absolute; right: 4px; bottom: 4px; left: 4px; display: flex; flex-wrap: wrap; gap: 4px; justify-content: end; align-items: center; pointer-events: none; font: 11px/1.4 var(--cp-view-font-family); }
-        .inspection [hidden] { display: none; }
+        .inspection[hidden], .inspection [hidden] { display: none; }
         .inspection button, .inspection-message { font: inherit; background: var(--cp-view-surface); color: var(--cp-view-text); border: 1px solid var(--cp-view-border-strong); border-radius: .625rem; padding: 4px 8px; }
         .inspection button { pointer-events: auto; cursor: pointer; }
         .inspection button:disabled { opacity: .6; cursor: not-allowed; }
@@ -336,6 +338,7 @@ export class WebTerminal implements WebTerminalHandle {
     this.#input = requiredElement(shadow, "textarea", HTMLTextAreaElement);
     this.#highlights = requiredElement(shadow, ".highlights", HTMLDivElement);
     this.#inspection = requiredElement(shadow, ".inspection", HTMLDivElement);
+    this.#inspection.hidden = this.#options.statusOverlay === false;
     this.#canvas.id = `hex1b-content-${randomId()}`;
     const scrollbarAccessibility = requiredElement(shadow, ".scrollbar-accessibility", HTMLDivElement);
     scrollbarAccessibility.setAttribute("aria-controls", this.#canvas.id);

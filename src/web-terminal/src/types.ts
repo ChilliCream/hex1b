@@ -328,6 +328,11 @@ interface WebTerminalCommonOptions extends InputPolicyOptions {
    * and cancelled gestures do not copy. Failures reach onInputError. Defaults to false.
    */
   copyOnSelect?: boolean;
+  /**
+   * Shows the built-in messages, Copy and Return to live over the output. When false, nothing covers the output;
+   * errors still reach onInputError and onStatus. Defaults to true.
+   */
+  statusOverlay?: boolean;
   onInputError?: (error: Error) => void;
   /** Must return undefined synchronously; async handlers cannot claim default UI ownership. */
   onSelectionUI?: (event: SelectionUIEvent) => undefined;
