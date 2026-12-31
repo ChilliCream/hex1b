@@ -277,7 +277,7 @@ public sealed class Hwt1PresentationAdapter :
     /// Projection and transport failures are fatal to the connection; they are not retried.
     /// </remarks>
     /// <exception cref="InvalidOperationException">The adapter is unattached or already has a reader.</exception>
-    /// <exception cref="InvalidDataException">Terminal graphics or text exceed the draft profile's limits.</exception>
+    /// <exception cref="InvalidDataException">The grid or its metadata exceeds the draft profile's limits.</exception>
     /// <exception cref="ObjectDisposedException">The adapter was already disposed when the read began.</exception>
     /// <exception cref="TimeoutException">The previous frame was not acknowledged in time.</exception>
     /// <exception cref="OperationCanceledException">The read was cancelled or the adapter was disposed.</exception>

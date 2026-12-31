@@ -504,6 +504,8 @@ Current projection limits are 4096 pixels per image axis, 32 MiB decoded per
 image, and 4096 cached images / 64 MiB decoded image data. These are spike
 guardrails, not production sizing guidance. Glyph textures, driver overhead,
 server history, and other allocations are separate costs.
+An image beyond a limit is left out of the frame and counted in one warning;
+text, input and the remaining images keep working.
 The complete unique active-image set is checked before allocating dense
 projection pixels, including per-placement Sixel damage/crop variants. Inactive
 cache entries are evicted before replacements are allocated. This per-view

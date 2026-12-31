@@ -210,7 +210,7 @@ public class WebTerminalProjectionTests
     }
 
     [TestMethod]
-    public void Encode_CompressedOverBudget_RejectsBeforeAnyInflation()
+    public void Encode_CompressedOverBudget_OmitsTheExcessBeforeInflation()
     {
         using var workload = new Hex1bAppWorkloadAdapter();
         using var terminal = CreateTerminal(workload);
@@ -224,18 +224,61 @@ public class WebTerminalProjectionTests
         using var snapshot = terminal.CreateSnapshot();
         Assert.AreEqual(3, snapshot.KgpImages.Count);
         var projection = new Hwt1RenderProjection();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var error = Assert.Throws<InvalidDataException>(() => projection.Encode(snapshot, Capabilities, 0, 1, 1));
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.Contains("64 MiB", error.Message);
-        Assert.AreEqual(0, projection.KgpMaterializationCount);
-        Assert.AreEqual(0, projection.RetainedImageCount);
-        Assert.AreEqual(0u, projection.Revision);
-        Assert.IsLessThan((long)pixels.Length, allocated, "Budget rejection must precede format-byte materialization.");
+
+        using var frame = Decode(projection.Encode(snapshot, Capabilities, 0, 1, 1));
+
+        AssertOmitted(frame, shown: 2, omitted: 1);
+        Assert.AreEqual(2, projection.KgpMaterializationCount, "An omitted image must not be inflated.");
+        Assert.AreEqual(2, projection.RetainedImageCount);
     }
 
     [TestMethod]
-    public void Encode_CompressedPngWithOversizedMetadata_RejectsPayloadBeforeInflation()
+    [DataRow(5000, 1)]
+    [DataRow(1, 5000)]
+    [DataRow(3000, 3000)]
+    public void Encode_OversizedKgpImage_KeepsTextAndOtherImages(int width, int height)
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        using var terminal = CreateTerminal(workload);
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize("prompt" +
+            "\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\" +
+            KgpTestHelper.BuildCommand($"a=T,f=24,s={width},v={height},o=z,i=2,c=10,r=5,C=1,q=2",
+                Compress(new byte[width * height * 3]))));
+        using var snapshot = terminal.CreateSnapshot();
+        Assert.AreEqual(2, snapshot.KgpImages.Count);
+
+        using var frame = Decode(new Hwt1RenderProjection().Encode(snapshot, Capabilities, 0, 1, 1));
+
+        AssertOmitted(frame, shown: 1, omitted: 1);
+        Assert.AreEqual("prompt", string.Concat(frame.Cells.Take(6).Select(cell => cell.Cell.Text)));
+    }
+
+    [TestMethod]
+    public void Encode_ManyOmittedPlacements_StaysWithinTheReceiverWarningLimit()
+    {
+        using var workload = new Hex1bAppWorkloadAdapter();
+        using var terminal = CreateTerminal(workload);
+        terminal.ApplyTokens(AnsiTokenizer.Tokenize(KgpTestHelper.BuildCommand(
+            "a=t,f=24,s=5000,v=1,o=z,i=1,q=2", Compress(new byte[5000 * 3])) +
+            string.Concat(Enumerable.Range(1, 300).Select(id => $"\x1b_Ga=p,i=1,p={id},c=1,r=1,C=1,q=2\x1b\\"))));
+        using var snapshot = terminal.CreateSnapshot();
+        Assert.AreEqual(300, snapshot.KgpPlacements.Count);
+
+        using var frame = Decode(new Hwt1RenderProjection().Encode(snapshot, Capabilities, 0, 1, 1));
+
+        AssertOmitted(frame, shown: 0, omitted: 300);
+    }
+
+    private static void AssertOmitted(DecodedFrame frame, int shown, int omitted)
+    {
+        var metadata = frame.Metadata.RootElement;
+        Assert.AreEqual(shown, metadata.GetProperty("placements").GetArrayLength());
+        var warning = TestSeq.Single(metadata.GetProperty("warnings").EnumerateArray().ToArray()).GetString()!;
+        Assert.StartsWith($"{omitted} image placements exceed", warning);
+    }
+
+    [TestMethod]
+    public void Encode_CompressedPngWithOversizedMetadata_OmitsPayloadBeforeInflation()
     {
         using var workload = new Hex1bAppWorkloadAdapter();
         using var terminal = CreateTerminal(workload);
@@ -249,13 +292,13 @@ public class WebTerminalProjectionTests
         var projection = new Hwt1RenderProjection();
         var before = GC.GetAllocatedBytesForCurrentThread();
 
-        var error = Assert.Throws<InvalidDataException>(() => projection.Encode(snapshot, Capabilities, 0, 1, 1));
+        var encoded = projection.Encode(snapshot, Capabilities, 0, 1, 1);
 
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.Contains("PNG payload", error.Message);
+        using var frame = Decode(encoded);
+        AssertOmitted(frame, shown: 0, omitted: 1);
         Assert.IsLessThan((long)png.Length / 8, allocated);
         Assert.AreEqual(0, projection.KgpMaterializationCount);
-        Assert.AreEqual(0u, projection.Revision);
         Assert.AreEqual(0L, projection.RetainedImageBytes);
     }
 
@@ -285,13 +328,10 @@ public class WebTerminalProjectionTests
         {
             using var snapshot = terminal.CreateSnapshot();
             Assert.AreEqual(3, snapshot.KgpImages.Count);
-            var before = GC.GetAllocatedBytesForCurrentThread();
-            var error = Assert.Throws<InvalidDataException>(() => projection.Encode(snapshot, Capabilities, 0, 1, 1));
-            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-            Assert.Contains("64 MiB", error.Message);
-            Assert.AreEqual(0, projection.KgpMaterializationCount);
-            Assert.AreEqual(0L, projection.RetainedImageBytes);
-            Assert.IsLessThan(1024L * 1024, allocated);
+            using var frame = Decode(projection.Encode(snapshot, Capabilities, 0, 1, 1));
+            AssertOmitted(frame, shown: 2, omitted: 1);
+            Assert.AreEqual(2, projection.KgpMaterializationCount);
+            Assert.IsLessThanOrEqualTo(64L * 1024 * 1024, projection.RetainedImageBytes);
         }
         projection.Clear();
         Assert.AreEqual(0L, projection.RetainedImageBytes);
@@ -684,7 +724,7 @@ public class WebTerminalProjectionTests
     }
 
     [TestMethod]
-    public void Encode_OverBudgetDamageVariants_RejectsBeforeDenseAllocationAndPreservesBaseline()
+    public void Encode_OverBudgetDamageVariants_OmitsTheExcessAndKeepsTheBaseline()
     {
         using var workload = new Hex1bAppWorkloadAdapter();
         using var terminal = CreateTerminal(workload);
@@ -700,24 +740,21 @@ public class WebTerminalProjectionTests
         Assert.AreEqual(9, snapshot.SixelPlacements.Count);
         Assert.IsFalse(source.HasMaterializedPixels);
 
-        var error = Assert.Throws<InvalidDataException>(() =>
-            projection.Encode(snapshot, Capabilities, 0, 1, 1));
+        // The baseline image leaves room for seven of the nine 8 MiB variants.
+        using var frame = Decode(projection.Encode(snapshot, Capabilities, 0, 1, 1));
 
-        Assert.Contains("64 MiB", error.Message);
-        Assert.IsFalse(source.HasMaterializedPixels);
-        Assert.AreEqual(1u, projection.Revision);
+        AssertOmitted(frame, shown: 8, omitted: 2);
         Assert.AreEqual(9, terminal.SixelPlacementCount);
         Assert.AreEqual(1, terminal.TrackedSixelCount);
         using var resumed = Decode(projection.Encode(baseline, Capabilities, 0, 2, 2));
-        Assert.AreEqual(1u, resumed.Metadata.RootElement.GetProperty("baseRevision").GetUInt32());
-        Assert.AreEqual(1, resumed.Metadata.RootElement.GetProperty("retainedImages").GetArrayLength());
+        Assert.AreEqual(2u, resumed.Metadata.RootElement.GetProperty("baseRevision").GetUInt32());
         Assert.AreEqual(0, resumed.Metadata.RootElement.GetProperty("images").GetArrayLength());
     }
 
     [TestMethod]
     [DataRow(4096, 4096)]
     [DataRow(4097, 6)]
-    public void Encode_OversizedSixel_RejectsBeforeDenseAllocation(int width, int height)
+    public void Encode_OversizedSixel_IsOmittedBeforeDenseAllocation(int width, int height)
     {
         using var workload = new Hex1bAppWorkloadAdapter();
         using var terminal = CreateTerminal(workload);
@@ -726,9 +763,9 @@ public class WebTerminalProjectionTests
         using var snapshot = terminal.CreateSnapshot();
         var source = TestSeq.Single(snapshot.SixelImages.Values);
 
-        Assert.Throws<InvalidDataException>(() =>
-            new Hwt1RenderProjection().Encode(snapshot, Capabilities, 0, 1, 1));
+        using var frame = Decode(new Hwt1RenderProjection().Encode(snapshot, Capabilities, 0, 1, 1));
 
+        AssertOmitted(frame, shown: 0, omitted: 1);
         Assert.IsFalse(source.HasMaterializedPixels);
         Assert.AreEqual(1, terminal.SixelPlacementCount);
     }

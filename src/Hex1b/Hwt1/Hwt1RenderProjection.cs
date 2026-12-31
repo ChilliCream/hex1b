@@ -46,7 +46,7 @@ internal sealed class Hwt1RenderProjection
         var full = forceFull || _previous.Length == 0 || _columns != snapshot.Width || _rows != snapshot.Height ||
             _indexedColors != indexedColors;
         _indexedColors = indexedColors;
-        var plannedImages = PreflightImages(snapshot, out var sixelKeys);
+        var plannedImages = PreflightImages(snapshot, out var sixelKeys, out var omittedKgpImages, out var omittedPlacements);
         TrimImages(plannedImages, full);
         var baseRevision = full ? 0 : Revision;
         Revision = checked(Revision + 1);
@@ -84,12 +84,17 @@ internal sealed class Hwt1RenderProjection
         var active = new HashSet<string>(StringComparer.Ordinal);
         var placements = new List<Hwt1RenderPlacement>();
         var warnings = new List<string>();
+        if (omittedPlacements > 0)
+            warnings.Add($"{omittedPlacements} image placements exceed the HWT1 limits (4096 pixels per axis, 32 MiB per image, " +
+                $"64 MiB and {MaxImageCount} images per frame) and are not shown.");
         var cw = snapshot.CellPixelWidth;
         var ch = snapshot.CellPixelHeight;
 
         foreach (var p in snapshot.KgpPlacements.OrderBy(p => p.ZIndex)
                      .ThenBy(p => p.ImageId).ThenBy(p => p.GraphId))
         {
+            if (omittedKgpImages.Contains(p.ImageId))
+                continue;
             if (!snapshot.KgpImages.TryGetValue(p.ImageId, out var image))
                 throw new InvalidDataException("Snapshot placement references a missing KGP image.");
             var resource = ProjectKgpImage(image);
@@ -143,6 +148,8 @@ internal sealed class Hwt1RenderProjection
                 warnings.Add($"Sixel at {p.Column},{p.Row}: raster unavailable ({p.Image.RasterStatus}).");
                 continue;
             }
+            if (!plannedImages.ContainsKey(key))
+                continue;
 
             // Crop/damage belongs to a placement, not to the shared Sixel resource.
             Hwt1RenderImage resource;
@@ -155,7 +162,6 @@ internal sealed class Hwt1RenderProjection
                 var pixels = p.GetPaintedPixels();
                 if (pixels is null)
                     throw new InvalidDataException("Sixel raster disappeared from a captured placement.");
-                EnsureImageSize(pixels.Width, pixels.Height);
                 var rgba = new byte[checked(pixels.Width * pixels.Height * 4)];
                 var offset = 0;
                 foreach (var pixel in pixels.AsSpan())
@@ -294,7 +300,6 @@ internal sealed class Hwt1RenderProjection
             width = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(16, 4));
             height = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(20, 4));
         }
-        EnsureImageSize(width, height);
         var key = $"k:{hash}:{width}:{height}:{format}";
         if (dimensionsOnly)
             return new(key, width, height, format == KgpFormat.Png ? "png" : "rgba", []);
@@ -327,12 +332,6 @@ internal sealed class Hwt1RenderProjection
         return new(key, width, height, "rgba", data);
     }
 
-    private static void EnsureImageSize(int width, int height)
-    {
-        if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || (long)width * height * 4 > MaxImageBytes)
-            throw new InvalidDataException("Image exceeds the HWT1 limit (4096 per axis, 32 MiB decoded).");
-    }
-
     private void Retain(Hwt1RenderImage resource, HashSet<string> active, List<Hwt1RenderImage> added, bool full,
         long budgetBytes)
     {
@@ -343,11 +342,17 @@ internal sealed class Hwt1RenderProjection
         _images[resource.Key] = (resource, Revision, budgetBytes);
     }
 
+    /// <summary>
+    /// Reserves the images of the frame. An image beyond a limit is left out, so that the rest of the screen stays usable.
+    /// </summary>
     private Dictionary<string, long> PreflightImages(
-        Hex1bTerminalSnapshot snapshot, out Dictionary<SixelPlacement, string> sixelKeys)
+        Hex1bTerminalSnapshot snapshot, out Dictionary<SixelPlacement, string> sixelKeys,
+        out HashSet<uint> omittedKgpImages, out int omittedPlacements)
     {
         var planned = new Dictionary<string, long>(StringComparer.Ordinal);
         sixelKeys = [];
+        omittedKgpImages = [];
+        omittedPlacements = 0;
         long bytes = 0;
         foreach (var placement in snapshot.KgpPlacements)
         {
@@ -355,10 +360,12 @@ internal sealed class Hwt1RenderProjection
                 throw new InvalidDataException("Snapshot placement references a missing KGP image.");
             var payloadBytes = image.IsZlibCompressed && image.CurrentFrameFormat == KgpFormat.Png
                 ? image.ReservedDecodedBytes : 0;
-            if (payloadBytes > MaxImageBytes)
-                throw new InvalidDataException("Image exceeds the HWT1 32 MiB PNG payload limit.");
             var resource = ProjectKgpImage(image, dimensionsOnly: true);
-            Reserve(resource.Key, resource.Width, resource.Height, payloadBytes);
+            if (!TryReserve(resource.Key, resource.Width, resource.Height, payloadBytes))
+            {
+                omittedKgpImages.Add(placement.ImageId);
+                omittedPlacements++;
+            }
         }
         foreach (var placement in snapshot.SixelPlacements)
         {
@@ -371,27 +378,30 @@ internal sealed class Hwt1RenderProjection
                 throw new InvalidDataException("Sixel raster disappeared from a captured placement.");
             }
             var key = SixelImageKey(placement);
-            Reserve(key, width, height);
+            if (!TryReserve(key, width, height))
+                omittedPlacements++;
             sixelKeys[placement] = key;
         }
         return planned;
 
-        void Reserve(string key, int width, int height, long payloadBytes = 0)
+        bool TryReserve(string key, int width, int height, long payloadBytes = 0)
         {
-            EnsureImageSize(width, height);
+            if (width is <= 0 or > 4096 || height is <= 0 or > 4096 || (long)width * height * 4 > MaxImageBytes ||
+                payloadBytes > MaxImageBytes)
+                return false;
             // Compressed PNG format bytes can dwarf their raster (for example,
             // ancillary metadata). Bound both payload retention and texture cost.
             var size = Math.Max((long)width * height * 4, payloadBytes);
             if (_images.TryGetValue(key, out var cached))
                 size = Math.Max(size, cached.BudgetBytes);
-            if (planned.TryGetValue(key, out var previous) && previous >= size)
-                return;
+            var isPlanned = planned.TryGetValue(key, out var previous);
+            if (previous >= size)
+                return true;
+            if (bytes + size - previous > ImageBudget || !isPlanned && planned.Count == MaxImageCount)
+                return false;
             planned[key] = size;
             bytes += size - previous;
-            if (bytes > ImageBudget)
-                throw new InvalidDataException("Visible graphics exceed the HWT1 64 MiB image-resource budget.");
-            if (planned.Count > MaxImageCount)
-                throw new InvalidDataException($"Visible graphics exceed the HWT1 {MaxImageCount}-image resource limit.");
+            return true;
         }
     }
 
