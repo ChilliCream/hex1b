@@ -15,17 +15,17 @@ test("Sizing defaults to Auto at the original 16px cell scale", () => {
 
 test("Sizing validates mode, font limits, and fixed grid bounds", () => {
   for (const sizing of [null, {}, { mode: "zoom" }, { mode: "auto", fontSize: 7 },
-    { mode: "auto", fontSize: 33 }, { mode: "auto", fontSize: 12.5 },
-    ...[0, -1, 1.5, NaN, Infinity, 301].map(columns => ({ mode: "fixed", columns, rows: 24 })),
-    ...[0, -1, 1.5, NaN, Infinity, 101].map(rows => ({ mode: "fixed", columns: 80, rows }))]) {
+    { mode: "auto", fontSize: 49 }, { mode: "auto", fontSize: 12.5 },
+    ...[0, -1, 1.5, NaN, Infinity, 1025].map(columns => ({ mode: "fixed", columns, rows: 24 })),
+    ...[0, -1, 1.5, NaN, Infinity, 257].map(rows => ({ mode: "fixed", columns: 80, rows }))]) {
     assert.throws(() => normalizeSizing(sizing));
   }
   assert.equal(normalizeSizing({ mode: "auto", fontSize: 8 }).fontSize, 8);
-  assert.equal(normalizeSizing({ mode: "auto", fontSize: 32 }).fontSize, 32);
+  assert.equal(normalizeSizing({ mode: "auto", fontSize: 48 }).fontSize, 48);
 });
 
 test("Fixed sizing accepts positive grids below the old minimums", () => {
-  for (const [columns, rows] of [[1, 1], [1, 24], [80, 1], [19, 9], [300, 100]]) {
+  for (const [columns, rows] of [[1, 1], [1, 24], [80, 1], [19, 9], [1024, 256]]) {
     const sizing = normalizeSizing({ mode: "fixed", columns, rows });
     assert.deepEqual(sizing, { mode: "fixed", fontSize: 16, columns, rows });
     assert.deepEqual(requestedGrid({ width: 0, height: 0 }, cellGeometry, sizing), { columns, rows });
@@ -47,7 +47,7 @@ test("Auto sizing retains local grid bounds and ignores hidden containers", () =
   assert.deepEqual(requestedGrid({ width: 190, height: 180 }, cellGeometry, normalizeSizing()), { columns: 19, rows: 9 });
   assert.deepEqual(requestedGrid({ width: 800, height: 20 }, cellGeometry, normalizeSizing()), { columns: 80, rows: 1 });
   assert.deepEqual(requestedGrid({ width: 10, height: 480 }, cellGeometry, normalizeSizing()), { columns: 1, rows: 24 });
-  assert.deepEqual(requestedGrid({ width: 10000, height: 10000 }, cellGeometry, normalizeSizing()), { columns: 300, rows: 100 });
+  assert.deepEqual(requestedGrid({ width: 10000, height: 10000 }, cellGeometry, normalizeSizing()), { columns: 1000, rows: 256 });
   assert.equal(requestedGrid({ width: 0, height: 480 }, cellGeometry, normalizeSizing()), null);
   assert.equal(requestedGrid({ width: 800, height: 0 }, cellGeometry, normalizeSizing()), null);
 });

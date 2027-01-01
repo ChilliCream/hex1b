@@ -298,7 +298,7 @@ Each inner surface retains the authoritative `columns*10` by `rows*20` aspect
 ratio and contain-fits the caller's sized outer element. A secondary view only
 scales when its container changes. In Auto mode, the primary observes its outer
 container and derives whole-cell dimensions from the requested text size.
-The footer's -/+ controls select nominal sizes 8..32, with 16 retaining the
+The footer's -/+ controls select nominal sizes 8..48, with 16 retaining the
 original 10x20 CSS-pixel cells. Display scale caps at `fontSize / 16`, rather
 than enlarging text to consume leftover pixels; grid bounds can require a
 smaller fit. The server still decides when the grid changes.
@@ -309,7 +309,7 @@ its window changes size instead of issuing a new producer resize. Returning
 to Auto restores the previous text-size preference. Sizing controls are
 disabled on secondaries; a view retains its policy for an explicit future
 primary claim. This adds no new HWT1 command or separate authority mechanism.
-Local requests remain bounded to 1..300 columns and 1..100 rows, independently
+Local requests remain bounded to 1..1024 columns and 1..256 rows, independently
 of a larger grid established by a native HMP1 primary.
 The glyph atlas starts at up to 2048x2048 and can grow to 4096x4096.
 The renderer rebuilds viewport draw geometry each frame, even when the wire

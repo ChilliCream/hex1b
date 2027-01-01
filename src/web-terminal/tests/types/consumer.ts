@@ -60,7 +60,7 @@ const asyncTooltip: TerminalScrollbarTooltipRenderer = async context => renderDe
 
 const container = document.createElement("div");
 const minimumFontSize: 8 = MIN_FONT_SIZE;
-const maximumFontSize: 32 = MAX_FONT_SIZE;
+const maximumFontSize: 48 = MAX_FONT_SIZE;
 console.log(minimumFontSize, maximumFontSize);
 const bindings: InputBinding[] = defaultInputBindings();
 const options: WebTerminalOptions = {
